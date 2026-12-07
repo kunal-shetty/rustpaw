@@ -1,0 +1,8 @@
+[package]
+name = "fx"
+description = "Rustpaw pixel effects engine: a small particle system and ~20 live pixel effects (update(dt) / draw(frame), with separate colour and light buffers)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
