@@ -6,8 +6,6 @@
 
 Written 100% in Rust · ~4 MB exe · ~10 MB RAM · starts in under 300 ms
 
-![Rustpaw on the desktop](docs/rustpaw-widget.png)
-
 </div>
 
 ---
