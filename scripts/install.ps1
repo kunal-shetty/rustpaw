@@ -1,9 +1,9 @@
 # Rustpaw installer: builds (if needed), installs to %LOCALAPPDATA%\Rustpaw, adds Desktop and
 # Start Menu shortcuts, optionally turns on "Start with Windows", and launches Rusty.
-#   powershell -ExecutionPolicy Bypass -File install.ps1 [-NoBuild] [-Autostart] [-Uninstall]
+#   powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-NoBuild] [-Autostart] [-Uninstall]
 param([switch]$NoBuild, [switch]$Autostart, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $dest = Join-Path $env:LOCALAPPDATA 'Rustpaw'
 $exe = Join-Path $dest 'rustpaw.exe'
 $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Rustpaw.lnk'
