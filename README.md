@@ -18,6 +18,7 @@ Rusty walks along your taskbar, perches on window title bars, chases your cursor
 
 - **Lives on your desktop.** A transparent, click-through window. Clicks pass through everywhere except the cat himself.
 - **Plain-English commands.** Uses NVIDIA Nemotron tool calling, with a fast local parser so everyday commands work instantly and offline.
+- **Sees your screen.** Ask for anything visible ("point at the play button", "go to the close button") and Rusty walks right up to it. A Nemotron vision model locates it from a screenshot: one look at the whole screen, then a zoomed look to pin the spot down.
 - **Finds your files.** A home-folder index that stays current and has fuzzy search (about 90k files in roughly 10 s). Everything stays on your PC.
 - **Safe by design.**
   - File actions are limited to your home folder.
@@ -67,6 +68,7 @@ Building needs Rust with the `x86_64-pc-windows-gnu` toolchain and MinGW (see [B
 | `what's 18% of 2400` | Answers `432` |
 | `move all screenshots on my desktop to a folder` | Shows the plan, asks, then carries the files over |
 | `what's in this pdf` | Reads it and sums it up |
+| `point at the spotify play button` | Looks at your screen and walks right up to it |
 | `undo` | Reverts the last file change |
 
 ## Commands
@@ -76,6 +78,8 @@ Building needs Rust with the `x86_64-pc-windows-gnu` toolchain and MinGW (see [B
 | `/help` | Lists what Rusty can do |
 | `/key <key>` | Stores your NVIDIA API key |
 | `/model <id>` · `/models` | Sets the AI model or lists the available ones |
+| `/look <thing>` | Finds something on screen and walks to it |
+| `/vision on\|off` | Turns screen vision on or off |
 | `/skin orange\|black\|gray\|white\|calico\|siamese\|tuxedo` | Changes his coat |
 | `/hat none\|party\|santa\|crown\|bow` | Gives him a hat |
 | `/size 2-5` | Sets his size |
@@ -108,7 +112,13 @@ perch_on_windows = true
 base_url = "https://integrate.api.nvidia.com/v1"
 timeout_secs = 15
 max_steps = 5
+model_vision = "nvidia/nemotron-nano-12b-v2-vl"
+screen_vision = "ask"          # ask once, then "on" or "off"
 ```
+
+### Screen vision and privacy
+
+Rusty only looks at your screen when a request is about something on it. The first time, he asks permission, and your answer is saved. When he looks, he sends a screenshot (a JPEG of about 160 KB) to NVIDIA's API. Screenshots are never written to disk. Turn screen vision off any time with `/vision off`.
 
 ## Build
 
