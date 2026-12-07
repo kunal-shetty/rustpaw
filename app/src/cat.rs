@@ -544,6 +544,10 @@ impl Cat {
                 }
                 self.finish_step();
             }
+            Step::EffectAt(k, x, y) => {
+                self.out.push(Out::Fx(k, At::World(x as f32, y as f32)));
+                self.finish_step();
+            }
             Step::Wait(ms) => {
                 if self.step_phase == 0 {
                     self.set(State::Wait(ms as f32 / 1000.0));
@@ -562,6 +566,8 @@ impl Cat {
         let x = tx + side * 14.0 * w.scale;
         let y = match t.kind {
             TargetKind::DesktopIcon => (t.y as f32 + 22.0 * w.scale).min(w.ground),
+            // feet just below the spot, so the raised paw lands on it
+            TargetKind::Point => (t.y as f32 + 10.0 * w.scale).min(w.ground),
             _ => w.ground,
         };
         (x.clamp(w.left + 18.0 * w.scale, w.right - 18.0 * w.scale), y)
@@ -751,6 +757,26 @@ mod tests {
             cat.update(1.0 / 30.0, w);
             t += 1.0 / 30.0;
         }
+    }
+
+    #[test]
+    fn walks_up_to_a_point_the_vision_model_found() {
+        let w = world();
+        let mut cat = Cat::new(1500.0, 1000.0, 7);
+        let (tx, mut rx) = oneshot::channel();
+        let spot = Target { x: 600, y: 400, kind: TargetKind::Point };
+        cat.play(vec![Step::WalkTo(spot), Step::PawTap, Step::EffectAt(EffectKind::Glint, 600, 400), Step::Wait(500), Step::CarryBack { count: 0 }], tx);
+        let mut closest = f32::MAX;
+        for _ in 0..30 * 15 {
+            cat.update(1.0 / 30.0, &w);
+            closest = closest.min(((cat.x - 600.0).powi(2) + (cat.y - 430.0).powi(2)).sqrt());
+            if rx.try_recv().is_ok() {
+                break;
+            }
+        }
+        assert!(closest < 50.0, "never reached the spot (closest {closest})");
+        assert!(cat.out.contains(&Out::Fx(EffectKind::Glint, At::World(600.0, 400.0))));
+        assert!((cat.x - 1500.0).abs() < 2.0 && cat.y == 1000.0, "didn't come home");
     }
 
     #[test]

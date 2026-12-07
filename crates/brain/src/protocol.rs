@@ -15,6 +15,8 @@ pub enum TargetKind {
     Window,
     Taskbar,
     Cat,
+    /// Any spot on screen the vision model found; the cat stands right beside it.
+    Point,
 }
 
 /// A point on screen in physical pixels.
@@ -40,6 +42,8 @@ pub enum Step {
     Read,
     /// Play an effect at the cat (or above it for UI effects).
     Effect(EffectKind),
+    /// Play an effect at a screen position (physical pixels).
+    EffectAt(EffectKind, i32, i32),
     /// Pause for this many milliseconds.
     Wait(u32),
 }
