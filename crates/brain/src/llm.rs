@@ -128,7 +128,32 @@ impl Client {
             body["tools"] = tools.clone();
             body["tool_choice"] = json!("auto");
         }
-        let req = self.http.post(format!("{}/chat/completions", self.base_url)).bearer_auth(key).json(&body).timeout(timeout).send();
+        let text = self.post(key, &body, timeout).await?;
+        parse_completion(&text)
+    }
+
+    /// Ask a vision model about one image (base64 JPEG). Returns the reply text.
+    pub async fn vision(&self, model: &str, jpeg_b64: &str, prompt: &str, timeout: Duration) -> Result<String, LlmError> {
+        let key = self.api_key.as_deref().ok_or(LlmError::NoKey)?;
+        let body = json!({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "/no_think"},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{jpeg_b64}")}},
+                    {"type": "text", "text": prompt}
+                ]}
+            ],
+            "temperature": 0.1,
+            "max_tokens": 400,
+            "stream": false,
+        });
+        let text = self.post(key, &body, timeout).await?;
+        Ok(parse_completion(&text)?.content.unwrap_or_default())
+    }
+
+    async fn post(&self, key: &str, body: &Value, timeout: Duration) -> Result<String, LlmError> {
+        let req = self.http.post(format!("{}/chat/completions", self.base_url)).bearer_auth(key).json(body).timeout(timeout).send();
         let resp = req.await.map_err(|e| if e.is_timeout() { LlmError::Timeout } else { LlmError::Http(e.to_string()) })?;
         let status = resp.status();
         let text = resp.text().await.map_err(|e| if e.is_timeout() { LlmError::Timeout } else { LlmError::Http(e.to_string()) })?;
@@ -138,7 +163,7 @@ impl Client {
             429 => return Err(LlmError::RateLimited),
             s => return Err(LlmError::Http(format!("HTTP {s}: {}", text.chars().take(200).collect::<String>()))),
         }
-        parse_completion(&text)
+        Ok(text)
     }
 
     /// GET /models: the model ids this endpoint offers.

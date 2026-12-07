@@ -13,6 +13,7 @@ pub mod safety;
 pub mod secrets;
 pub mod store;
 pub mod tools;
+pub mod vision;
 
 pub use agent::{Brain, UiSink};
 pub use config::Config;
