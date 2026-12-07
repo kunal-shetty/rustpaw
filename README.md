@@ -1,43 +1,139 @@
-# Rustpaw
+<div align="center">
 
-Rusty is a pixel cat who lives on your Windows desktop. He walks, perches on windows, chases your cursor and naps. Press **Ctrl+Space** and tell him what to do: open apps and sites, find and move files, set timers, do quick math. Written 100% in Rust.
+# 🐾 Rustpaw
 
-![sprites](docs/rustpaw-sprites.png)
+**A tiny pixel cat who lives on your Windows desktop and does things for you.**
 
-## Install (one click)
+Written 100% in Rust · ~4 MB exe · ~10 MB RAM · starts in under 300 ms
 
-Double-click **`Install Rustpaw.cmd`**. It:
+![Rustpaw on the desktop](docs/rustpaw-widget.png)
 
-- builds a release binary
-- installs it to `%LOCALAPPDATA%\Rustpaw`
-- adds Desktop and Start Menu shortcuts
-- turns on "Start with Windows" (you can switch this off from the tray menu)
-- launches Rusty
+</div>
 
-Uninstall: `powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall`
+---
 
-## First run
+Rusty walks along your taskbar, perches on window title bars, chases your cursor, hunts the odd butterfly and naps when you're away. Press **Ctrl+Space** and tell him what you need in plain English. He finds files, opens apps and sites, moves things around, sets timers and reads documents, acting each step out on screen as he goes.
 
-Press Ctrl+Space and type `/key nvapi-...` to store your NVIDIA API key in Windows Credential Manager. Local commands work without a key:
+## Features
 
-- `open spotify`
-- `youtube`
-- `find resume pdf`
-- `timer 10m tea`
-- `18% of 2400`
-- `undo`
-- `/help`
+- **Lives on your desktop.** A transparent, click-through window. Clicks pass through everywhere except the cat himself.
+- **Plain-English commands.** Uses NVIDIA Nemotron tool calling, with a fast local parser so everyday commands work instantly and offline.
+- **Finds your files.** A home-folder index that stays current and has fuzzy search (about 90k files in roughly 10 s). Everything stays on your PC.
+- **Safe by design.**
+  - File actions are limited to your home folder.
+  - Never deletes anything.
+  - Never runs shell commands.
+  - Asks before moving or renaming anything.
+  - Everything can be undone.
+- **20 pixel effects.** Sparkles, confetti, portals, hearts, snow in December, and more.
+- **Make him yours.** 7 coat colours, hats, 4 sizes, sounds, and quiet hours.
+- **Light.** No Electron and no webview: raw Win32 with a layered window and per-pixel alpha.
 
-## Settings
+## Install
 
-Change settings from the tray icon (skins, hats, size, sounds, chase, wander, autostart), or with `/settings`, which opens `%APPDATA%\Rustpaw\config.toml`.
+Double-click **`scripts/Install Rustpaw.cmd`**. It:
+
+1. builds a release binary
+2. installs it to `%LOCALAPPDATA%\Rustpaw`
+3. adds **Desktop** and **Start Menu** shortcuts
+4. turns on **Start with Windows** (you can switch this off from the tray menu)
+5. launches Rusty
+
+```powershell
+# the same thing, by hand (or with options)
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Autostart] [-NoBuild]
+
+# remove it
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall
+```
+
+Building needs Rust with the `x86_64-pc-windows-gnu` toolchain and MinGW (see [Build](#build)).
+
+## Getting started
+
+1. Press **Ctrl+Space** to open the command bar. If another app already uses that shortcut, Rustpaw falls back to **Ctrl+Shift+Space**.
+2. Add your free NVIDIA API key from [build.nvidia.com](https://build.nvidia.com):
+   ```
+   /key nvapi-xxxxxxxx
+   ```
+   The key is stored in Windows Credential Manager, never in a file. Simple commands work without a key.
+3. Try one of these:
+
+| Say | Rusty |
+|---|---|
+| `find my resume` | Walks to the file and reveals it in Explorer |
+| `open spotify` · `go to github.com` | Paw-taps the taskbar and opens it |
+| `remind me in 25 min to stretch` | Sets a timer and shows an hourglass beside him |
+| `what's 18% of 2400` | Answers `432` |
+| `move all screenshots on my desktop to a folder` | Shows the plan, asks, then carries the files over |
+| `what's in this pdf` | Reads it and sums it up |
+| `undo` | Reverts the last file change |
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `/help` | Lists what Rusty can do |
+| `/key <key>` | Stores your NVIDIA API key |
+| `/model <id>` · `/models` | Sets the AI model or lists the available ones |
+| `/skin orange\|black\|gray\|white\|calico\|siamese\|tuxedo` | Changes his coat |
+| `/hat none\|party\|santa\|crown\|bow` | Gives him a hat |
+| `/size 2-5` | Sets his size |
+| `/sleep` · `/wake` | Nap time, or wake him up |
+| `/settings` | Opens `config.toml` |
+| `/clear` | Clears his chat history |
+| `/quit` | Says bye |
+
+Most of these are also in the **tray icon** menu, along with sounds, cursor chasing, wandering and Start with Windows.
+
+**Mouse:** click Rusty to pet him, double-click to talk, right-click for the menu, or drag him anywhere and let go.
+
+## Configuration
+
+Settings live in `%APPDATA%\Rustpaw\config.toml`, next to the file index, history and log:
+
+```toml
+hotkey = "Ctrl+Space"
+quiet_hours = "23:00-08:00"   # no sounds or wandering
+sounds = true
+
+[cat]
+size = 3
+skin = "orange"
+hat = "none"
+chase_cursor = true
+perch_on_windows = true
+
+[ai]
+base_url = "https://integrate.api.nvidia.com/v1"
+timeout_secs = 15
+max_steps = 5
+```
 
 ## Build
 
-```
-cargo build --release -p rustpaw     # needs the x86_64-pc-windows-gnu toolchain + MinGW (windres embeds the icon)
-cargo test --workspace
-rustpaw.exe --preview <dir>          # render the PNG previews in docs/
+```bash
+cargo build --release -p rustpaw   # target/release/rustpaw.exe
+cargo test --workspace             # 50 tests
+rustpaw.exe --preview docs         # render the preview images
+rustpaw.exe --export-icon app.ico  # export the cat icon
 ```
 
-The cat art is from Paws & Puzzles (`tools/gen_cat.py` in that repo); the side-view walk, carry and pounce poses were drawn to match.
+The build uses the GNU toolchain. Put MinGW's `bin` folder (gcc, dlltool, windres) on your `PATH`, and make sure that path has no spaces. `windres` embeds the icon; if it's missing, the build still works and the exe gets a generic icon.
+
+### Project layout
+
+```
+app/            the desktop app: window, cat, renderer, panels, tray
+crates/brain/   commands, AI agent, file index, safety rules, undo
+crates/fx/      pixel effects and particles
+scripts/        installer
+```
+
+## Effects
+
+![Effects](docs/rustpaw-effects.png)
+
+## Credits
+
+Rusty's look comes from the cat in **Paws & Puzzles**. The art for walking, carrying and pouncing was drawn to match.
