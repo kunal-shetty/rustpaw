@@ -426,89 +426,87 @@ fn file_icon(f: &mut Frame, x: i32, y: i32) {
     art(f, x, y, &["kkkkk.", "kWWWkk", "kWssWk", "kWeeWk", "kWeeWk", "kkkkkk"]);
 }
 
-/// Returns the frame and where the side-view head top is (for hats).
+/// Returns the frame and the hat offset relative to the front-view head.
 fn side(p: Side) -> (Frame, (i32, i32)) {
     let mut g = Grid::new();
-    let by = 23 + p.bob + p.body_dy;
-    // tail, curling up behind
+    let by = 20 + p.bob + p.body_dy; // body centre line
+    let hip = by + 2;
+    // tail: rises from the rump and curls at the tip
     let t = p.tail;
-    g.path(&[(6, by - 1), (3, by - 4), (2 + t, by - 8), (3 + t, by - 11)], 3, M::Fur);
-    g.over(2 + t, by - 7, M::Stripe);
-    g.over(3, by - 4, M::Stripe);
-    // legs (stubby)
-    let leg = |g: &mut Grid, x: i32, (dx, lift): (i32, i32), m: M| {
-        if p.leap {
-            return;
-        }
-        let foot = 30 - lift;
-        g.rect(x + dx, by + 2, 3, (foot - by - 2).max(1), m);
-        g.rect(x + dx, foot - 1, 3, 1, M::Muzzle);
+    g.path(&[(6, by), (4, by - 2), (3, by - 5), (3 + t, by - 8), (5 + t, by - 10)], 2, M::Fur);
+    g.over(3, by - 5, M::Stripe);
+    g.over(4 + t, by - 9, M::Stripe);
+    // one leg: from the hip to a little white paw on the ground
+    let leg = |g: &mut Grid, hx: i32, (dx, lift): (i32, i32), m: M| {
+        let (fx, fy) = if p.leap {
+            (hx + dx, hip + 4)
+        } else {
+            (hx + dx, 29 - lift)
+        };
+        g.path(&[(hx, hip), (hx + dx / 2, (hip + fy) / 2), (fx, fy - 1)], 2, m);
+        g.rect(fx - 1, fy - 1, 3, 2, M::Muzzle);
     };
-    leg(&mut g, 7, p.legs[0], M::Stripe);
-    leg(&mut g, 16, p.legs[2], M::Stripe);
-    // round body
-    let rx = 9.0 * p.stretch.max(0.8);
-    g.ellipse(12.0, by as f32, rx, 5.5, M::Fur);
-    g.ellipse_over(13.0, by as f32 + 3.0, rx - 3.0, 2.0, M::Muzzle);
-    for sx in [8, 11, 14] {
-        g.over(sx, by - 5, M::Stripe);
-        g.over(sx, by - 4, M::Stripe);
+    // far legs first, a shade darker
+    leg(&mut g, 8, p.legs[0], M::Stripe);
+    leg(&mut g, 17, p.legs[2], M::Stripe);
+    // slim body
+    let rx = 7.5 * p.stretch.max(0.8);
+    g.ellipse(13.0, by as f32, rx, 3.6, M::Fur);
+    g.ellipse_over(14.0, by as f32 + 2.6, rx - 3.0, 1.2, M::Muzzle);
+    for sx in [9, 12, 15] {
+        g.over(sx, by - 3, M::Stripe);
+        g.over(sx, by - 2, M::Stripe);
     }
+    // near legs
     leg(&mut g, 10, p.legs[1], M::Fur);
     leg(&mut g, 19, p.legs[3], M::Fur);
-    if p.leap {
-        g.path(&[(19, by + 2), (24, by + 4)], 3, M::Fur);
-        g.rect(23, by + 3, 3, 2, M::Muzzle);
-        g.path(&[(6, by + 2), (2, by + 4)], 3, M::Fur);
-        g.rect(1, by + 3, 3, 2, M::Muzzle);
-    }
-    // big round head
-    let hx = 21;
-    let hy = 14 + p.bob + p.body_dy + p.head_dy;
-    g.tri((hx - 7, hy - 4), (hx - 6, hy - 11), (hx - 1, hy - 7), M::Fur);
-    g.tri((hx + 1, hy - 7), (hx + 5, hy - 11), (hx + 6, hy - 4), M::Fur);
-    g.tri((hx - 5, hy - 6), (hx - 5, hy - 9), (hx - 3, hy - 7), M::Pink);
-    g.tri((hx + 3, hy - 7), (hx + 5, hy - 9), (hx + 5, hy - 6), M::Pink);
-    g.ellipse(hx as f32, hy as f32, 8.5, 7.0, M::Fur);
-    g.ellipse_over(hx as f32 - 3.0, hy as f32 - 4.0, 3.0, 1.3, M::Lit);
+    // big round head (the cute part)
+    let hx = 22;
+    let hy = 13 + p.bob + p.body_dy + p.head_dy;
+    g.tri((hx - 5, hy - 3), (hx - 4, hy - 9), (hx - 1, hy - 5), M::Fur);
+    g.tri((hx + 1, hy - 5), (hx + 4, hy - 9), (hx + 5, hy - 3), M::Fur);
+    g.tri((hx - 4, hy - 4), (hx - 4, hy - 7), (hx - 2, hy - 5), M::Pink);
+    g.tri((hx + 2, hy - 5), (hx + 4, hy - 7), (hx + 4, hy - 4), M::Pink);
+    g.ellipse(hx as f32, hy as f32, 6.5, 5.5, M::Fur);
+    g.ellipse_over(hx as f32 - 2.5, hy as f32 - 3.5, 2.5, 1.0, M::Lit);
     for sx in [hx - 2, hx, hx + 2] {
-        g.over(sx, hy - 6, M::Stripe);
         g.over(sx, hy - 5, M::Stripe);
     }
-    g.over(hx - 7, hy, M::Stripe);
-    g.over(hx - 7, hy + 1, M::Stripe);
-    // muzzle and face, looking right
-    g.ellipse_over(hx as f32 + 5.0, hy as f32 + 3.5, 3.5, 2.4, M::Muzzle);
+    g.ellipse_over(hx as f32 + 4.0, hy as f32 + 2.5, 2.8, 2.0, M::Muzzle);
     let mut f = g.render();
-    art(&mut f, hx + 1, hy - 2, &["kkkk", "kWbk", "kbbk", "kkkk"]);
-    art(&mut f, hx + 7, hy + 1, &["pp"]);
-    art(&mut f, hx + 5, hy + 3, &["k.k", ".k."]);
-    art(&mut f, hx + 8, hy + 3, &["kk"]);
+    art(&mut f, hx + 1, hy - 3, &["kkkk", "kWbk", "kbbk", "kkkk"]);
+    art(&mut f, hx + 6, hy + 1, &["p"]);
+    art(&mut f, hx + 4, hy + 3, &["k.k", ".k."]);
+    art(&mut f, hx + 8, hy + 2, &["kk"]);
     if p.carry {
-        file_icon(&mut f, hx + 6, hy + 3);
+        file_icon(&mut f, hx + 3, hy + 3);
     }
-    (f, (hx - 5, hy - 8))
+    (f, (hx - 16, hy - 15))
 }
 
 fn walk(i: usize, carry: bool) -> Side {
-    const DX: [i32; 6] = [1, 1, 0, -1, -1, 0];
-    const LIFT: [i32; 6] = [0, 0, 0, 0, 1, 1];
-    let phase = [0usize, 3, 3, 0];
+    // four frames of stance (paw slides back), two of swing (paw lifts and steps forward)
+    const DX: [i32; 6] = [2, 1, 0, -1, -1, 1];
+    const LIFT: [i32; 6] = [0, 0, 0, 0, 2, 2];
+    // diagonal pairs move together: back-near with front-far, back-far with front-near
+    let phase = [3usize, 0, 0, 3];
     let mut legs = [(0, 0); 4];
     for (k, ph) in phase.iter().enumerate() {
         let f = (i + ph) % 6;
         legs[k] = (DX[f], LIFT[f]);
     }
-    Side { legs, bob: if i == 1 || i == 4 { -1 } else { 0 }, tail: [0, 1, 1, 0, -1, -1][i], carry, stretch: 1.0, ..Default::default() }
+    let bob = if i == 1 || i == 4 { -1 } else { 0 };
+    Side { legs, bob, tail: [0, 1, 1, 0, -1, -1][i], carry, stretch: 1.0, ..Default::default() }
 }
 
 fn pounce(i: usize) -> Side {
     let stand = Side { stretch: 1.0, ..Default::default() };
     match i {
-        0 => Side { body_dy: 2, head_dy: 1, tail: 1, ..stand },
-        1 => Side { body_dy: 2, head_dy: 2, tail: -1, ..stand },
-        2 => Side { body_dy: -3, stretch: 1.15, leap: true, tail: 2, ..stand },
-        3 => Side { body_dy: 1, head_dy: 2, legs: [(-1, 1), (-1, 1), (1, 0), (1, 0)], ..stand },
+        // wiggle down, crouch, leap with legs stretched, land
+        0 => Side { body_dy: 2, head_dy: 1, tail: 1, legs: [(-1, 0), (-1, 0), (1, 0), (1, 0)], ..stand },
+        1 => Side { body_dy: 3, head_dy: 1, tail: -1, legs: [(-2, 0), (-2, 0), (2, 0), (2, 0)], ..stand },
+        2 => Side { body_dy: -4, stretch: 1.15, leap: true, tail: 2, legs: [(-5, 0), (-4, 0), (4, 0), (5, 0)], ..stand },
+        3 => Side { body_dy: 1, head_dy: 1, legs: [(-2, 1), (-2, 1), (2, 0), (2, 0)], ..stand },
         _ => stand,
     }
 }
@@ -569,8 +567,8 @@ impl Sheet {
         };
         let fin_side = |(mut f, (ax, ay)): (Frame, (i32, i32))| {
             recolor(&mut f, skin);
-            // the hats are placed for the front head (top at x≈16, y≈7)
-            hat(&mut f, hat_name, ax - 11, ay - 6);
+            // hats are drawn for the front head; side() says how far to shift them
+            hat(&mut f, hat_name, ax, ay);
             f
         };
         let d = Front::default();
