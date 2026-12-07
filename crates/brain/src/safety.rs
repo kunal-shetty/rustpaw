@@ -15,7 +15,7 @@ pub enum Risk {
 /// The risk tier of a tool. Unknown tools are not offered.
 pub fn risk_of(tool: &str) -> Risk {
     match tool {
-        "find_file" | "open_file" | "reveal_file" | "open_app" | "open_url" | "summarize_file" | "set_timer" | "remind" => Risk::Safe,
+        "find_file" | "open_file" | "reveal_file" | "open_app" | "open_url" | "summarize_file" | "set_timer" | "remind" | "look_at_screen" => Risk::Safe,
         "create_folder" | "move_files" | "rename_file" => Risk::Confirm,
         _ => Risk::NotOffered,
     }

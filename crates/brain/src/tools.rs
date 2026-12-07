@@ -45,6 +45,14 @@ pub fn definitions() -> Value {
             "properties": {"minutes": {"type": "number"}, "message": {"type": "string"}},
             "required": ["minutes"]
         })),
+        func("look_at_screen", "Look at the user's screen (a screenshot goes to a vision model) to find something visible, like a button, window, icon or text, and walk the cat right up to it. Can also answer a question about what is on screen.", json!({
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "What to find, described visually, e.g. 'the Spotify play button', 'the close X of the Chrome window'"},
+                "question": {"type": "string", "description": "A question about the screen, e.g. 'what song is playing?'"},
+                "then": {"type": "string", "enum": ["go", "none"], "description": "go: the cat walks to the target (default). none: just report where it is."}
+            }
+        })),
         func("create_folder", "Create a folder. Needs the user's confirmation.", json!({
             "type": "object",
             "properties": {"parent": {"type": "string", "description": "e.g. 'Desktop', 'Documents/Projects' or a full path"}, "name": {"type": "string"}},

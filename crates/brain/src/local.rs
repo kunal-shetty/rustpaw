@@ -21,6 +21,10 @@ pub enum Local {
     Hat(String),
     Size(u32),
     Effect(String),
+    /// /look <thing>: find something on screen and point at it.
+    Look(String),
+    /// /vision on|off (None: show the current setting).
+    Vision(Option<bool>),
     Quit,
 }
 
@@ -62,6 +66,12 @@ pub fn parse(input: &str) -> Option<Local> {
             "sleep" => Local::Sleep,
             "wake" => Local::Wake,
             "quit" | "exit" => Local::Quit,
+            "look" | "point" => Local::Look(arg.to_string()),
+            "vision" => Local::Vision(match arg.to_lowercase().as_str() {
+                "on" | "yes" | "true" => Some(true),
+                "off" | "no" | "false" => Some(false),
+                _ => None,
+            }),
             _ => Local::Help,
         });
     }
@@ -418,5 +428,7 @@ mod tests {
         assert_eq!(parse("/key nvapi-abc"), Some(Local::SetKey("nvapi-abc".into())));
         assert_eq!(parse("/skin Black"), Some(Local::Skin("black".into())));
         assert_eq!(parse("undo"), Some(Local::Undo));
+        assert_eq!(parse("/look the play button"), Some(Local::Look("the play button".into())));
+        assert_eq!(parse("/vision off"), Some(Local::Vision(Some(false))));
     }
 }

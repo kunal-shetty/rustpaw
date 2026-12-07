@@ -50,6 +50,10 @@ pub struct AiConfig {
     /// Seconds before the cat gives up with a shrug.
     pub timeout_secs: u64,
     pub max_steps: usize,
+    /// Vision model that looks at screenshots to find things on screen.
+    pub model_vision: String,
+    /// Screen vision: "ask" (confirm once), "on" or "off".
+    pub screen_vision: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -96,6 +100,8 @@ impl Default for AiConfig {
             model_smart: "nvidia/nemotron-3-super-120b-a12b".into(),
             timeout_secs: 15,
             max_steps: 5,
+            model_vision: "nvidia/nemotron-nano-12b-v2-vl".into(),
+            screen_vision: "ask".into(),
         }
     }
 }

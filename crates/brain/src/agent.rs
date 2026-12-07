@@ -14,6 +14,7 @@ use crate::protocol::*;
 use crate::safety::{self, check_path, display, risk_of, Risk};
 use crate::store::Store;
 use crate::tools::{self, Plan};
+use crate::vision;
 use fx::EffectKind;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
@@ -68,6 +69,8 @@ You cannot run shell commands or delete files. File changes are limited to the u
 To find a file use find_file; it also reveals it (then='open' if the user wants it opened). \
 To move several files, use wildcards in move_files paths (e.g. '{desktop}\\Screenshot*.png'). \
 For summaries, call summarize_file then answer from its text in at most 6 short lines.\n\
+For anything visible on screen (a button, a window, an icon, some text, \"go to X\", \"what's on my screen\") \
+call look_at_screen: it finds the spot from a screenshot and you walk right up to it. Files on disk still use find_file.\n\
 Now: {now}. Home: {}. Desktop: {desktop}. Downloads: {downloads}.",
         display(home)
     )
@@ -160,8 +163,9 @@ pub const HELP: &str = "Things I can do:\n\
 - what's 18% of 2400\n\
 - move all screenshots on my desktop to a folder\n\
 - what's in this pdf (after finding it)\n\
+- point at the play button / go to the close button (I look at your screen)\n\
 - undo\n\
-Settings: /key <nvidia key>, /model <id>, /models, /skin orange|black|gray|white|calico|siamese, /hat none|party|santa|crown|bow, /size 2-5, /settings, /clear, /sleep, /quit";
+Settings: /look <thing>, /vision on|off, /key <nvidia key>, /model <id>, /models, /skin orange|black|gray|white|calico|siamese, /hat none|party|santa|crown|bow, /size 2-5, /settings, /clear, /sleep, /quit";
 
 impl Brain {
     pub fn new(cfg: Config, store: Arc<Store>, index: Arc<FileIndex>, ui: Arc<dyn UiSink>) -> Arc<Self> {
@@ -360,6 +364,32 @@ impl Brain {
             Local::Sleep => self.ui.send(UiEvent::Ui(UiCommand::Sleep)),
             Local::Wake => self.ui.send(UiEvent::Ui(UiCommand::Wake)),
             Local::Quit => self.ui.send(UiEvent::Ui(UiCommand::Quit)),
+            Local::Look(what) => {
+                if what.trim().is_empty() {
+                    self.reply("Tell me what to look for, like /look the play button.", Mood::Neutral);
+                } else {
+                    self.ui.send(UiEvent::Thinking(true));
+                    let r = self.look(Some(&what), None, true).await;
+                    self.ui.send(UiEvent::Thinking(false));
+                    if r.value["found"] == json!(true) {
+                        let what_is = r.value["what"].as_str().filter(|s| !s.is_empty()).unwrap_or(&what).to_string();
+                        self.reply(format!("Here: {what_is}."), Mood::Happy);
+                    } else {
+                        self.reply(r.value["error"].as_str().unwrap_or("I couldn't spot that.").to_string(), Mood::Shrug);
+                    }
+                }
+            }
+            Local::Vision(v) => match v {
+                Some(on) => {
+                    self.update_cfg(|c| c.ai.screen_vision = if on { "on".into() } else { "off".into() });
+                    let msg = if on { "Eyes open! I'll look at your screen when you ask about something on it." } else { "Eyes closed. I won't look at your screen." };
+                    self.reply(msg, Mood::Happy);
+                }
+                None => {
+                    let c = self.config();
+                    self.reply(format!("Screen vision: {} (model {}). Use /vision on or /vision off.", c.ai.screen_vision, c.ai.model_vision), Mood::Neutral);
+                }
+            },
         }
         let _ = original;
         true
@@ -526,8 +556,125 @@ impl Brain {
                 ToolResult::ok(json!({ "ok": true, "timer_set_for": fmt_duration(secs), "message": msg }))
             }
             "create_folder" | "move_files" | "rename_file" => self.change_files(name, args).await,
+            "look_at_screen" => {
+                let target = arg_str(args, "target");
+                let question = arg_str(args, "question");
+                if target.is_none() && question.is_none() {
+                    return ToolResult::err("give a target or a question");
+                }
+                let go = arg_str(args, "then").map(|t| t != "none").unwrap_or(true);
+                self.look(target, question, go && target.is_some()).await
+            }
             _ => ToolResult::err(format!("unknown tool {name}")),
         }
+    }
+
+    /// Screen vision is opt-in: ask once, remember the answer.
+    async fn vision_allowed(&self) -> bool {
+        let c = self.config();
+        match c.ai.screen_vision.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => {
+                let (tx, rx) = oneshot::channel();
+                self.ui.send(UiEvent::Confirm {
+                    title: "Can I look at your screen?".into(),
+                    lines: vec![
+                        "I'd send a screenshot to NVIDIA's".into(),
+                        format!("vision model ({})", c.ai.model_vision.rsplit('/').next().unwrap_or("")),
+                        "to find things on it. Nothing is".into(),
+                        "saved. Turn off any time: /vision off".into(),
+                    ],
+                    reply: tx,
+                });
+                let yes = matches!(tokio::time::timeout(Duration::from_secs(120), rx).await, Ok(Ok(true)));
+                self.update_cfg(|c| c.ai.screen_vision = if yes { "on".into() } else { "off".into() });
+                yes
+            }
+        }
+    }
+
+    /// Look at the screen for `target` (and/or answer `question`); walk to it when `go`.
+    async fn look(&self, target: Option<&str>, question: Option<&str>, go: bool) -> ToolResult {
+        let (client, cfg) = (self.client.read().unwrap().clone(), self.config());
+        if !client.has_key() {
+            return ToolResult::err("I need an NVIDIA API key to see. Type /key nvapi-...");
+        }
+        if !self.vision_allowed().await {
+            return ToolResult::err("Screen vision is off. Turn it on with /vision on.");
+        }
+        let model = cfg.ai.model_vision.clone();
+        let timeout = Duration::from_secs(cfg.ai.timeout_secs.max(30));
+        let (dl, dt, dw, dh) = vision::desktop_rect();
+        let shot = match tokio::task::spawn_blocking(move || vision::shot(dl, dt, dw, dh, 1280)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return ToolResult::err(e),
+            Err(_) => return ToolResult::err("screen capture failed"),
+        };
+        let ask = |shot: vision::Shot, prompt: String| {
+            let (client, model) = (client.clone(), model.clone());
+            async move {
+                let reply = client.vision(&model, &shot.jpeg_b64, &prompt, timeout).await;
+                (shot, reply)
+            }
+        };
+        let prompt = vision::prompt(target, question, shot.w, shot.h, false);
+        let (shot, reply) = ask(shot, prompt).await;
+        let text = match reply {
+            Ok(t) => t,
+            Err(e) => {
+                crate::log(&format!("vision error: {e}"));
+                return ToolResult::err(match e {
+                    LlmError::Timeout => "Looking took too long. Try again?".to_string(),
+                    LlmError::Auth => "NVIDIA rejected my key. Set a new one with /key.".to_string(),
+                    other => format!("I couldn't see ({other}). Check the vision model with /vision."),
+                });
+            }
+        };
+        crate::log(&format!("vision: {}", text.chars().take(300).collect::<String>()));
+        let Some(seen) = vision::parse_seen(&text, shot.w, shot.h) else {
+            // no JSON: treat it as a plain answer about the screen
+            let t = crate::llm::strip_thinking(&text);
+            return ToolResult { value: json!({ "found": false, "answer": t }), ok: question.is_some() };
+        };
+        if target.is_none() || !seen.found {
+            if target.is_some() {
+                self.play(vec![Step::Effect(EffectKind::Question)]).await;
+            }
+            let err = if target.is_some() { format!("I couldn't spot that on screen{}.", if seen.what.is_empty() { String::new() } else { format!(" (I see {})", seen.what) }) } else { String::new() };
+            return ToolResult { value: json!({ "found": seen.found, "what": seen.what, "answer": seen.answer, "error": err }), ok: target.is_none() };
+        }
+        let (mut x, mut y) = shot.to_screen(seen.x, seen.y);
+        let mut what = seen.what.clone();
+        // second look: a full-resolution crop around the first guess
+        if shot.src_w > shot.w as i32 + 8 {
+            let side = 480.min(dw).min(dh);
+            let cl = (x - side / 2).clamp(dl, dl + dw - side);
+            let ct = (y - side / 2).clamp(dt, dt + dh - side);
+            if let Ok(Ok(crop)) = tokio::task::spawn_blocking(move || vision::shot(cl, ct, side, side, side as usize)).await {
+                let prompt = vision::prompt(target, None, crop.w, crop.h, true);
+                let (crop, reply) = ask(crop, prompt).await;
+                if let Some(fine) = reply.ok().and_then(|t| vision::parse_seen(&t, crop.w, crop.h)).filter(|s| s.found) {
+                    (x, y) = crop.to_screen(fine.x, fine.y);
+                    if !fine.what.is_empty() {
+                        what = fine.what;
+                    }
+                }
+            }
+        }
+        if go {
+            let spot = Target { x, y, kind: TargetKind::Point };
+            self.play(vec![
+                Step::WalkTo(spot),
+                Step::PawTap,
+                Step::EffectAt(EffectKind::Glint, x, y),
+                Step::EffectAt(EffectKind::PawRipple, x, y),
+                Step::Wait(2500),
+                Step::CarryBack { count: 0 },
+            ])
+            .await;
+        }
+        ToolResult::ok(json!({ "found": true, "x": x, "y": y, "what": what, "answer": seen.answer }))
     }
 
     async fn set_timer(&self, seconds: u64, message: &str) {
