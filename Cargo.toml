@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fx", "crates/brain", "app"]
+members = ["crates/fx", "crates/brain", "app", "server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,7 +13,8 @@ brain = { path = "crates/brain" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process"] }
+tracing = "0.1"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -32,6 +33,10 @@ windows = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Registry",
     "Win32_Media_Audio",
     "Win32_Storage_FileSystem",
