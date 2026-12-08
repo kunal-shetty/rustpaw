@@ -72,13 +72,19 @@ pub fn effects_sheet(path: &Path) -> std::io::Result<()> {
     let cols = 5;
     let cell_w = lw * sc + 8;
     let cell_h = lh * sc + 30;
-    let mut c = Canvas::new(cols * cell_w + 8, 4 * cell_h + 8);
+    let rows = (EffectKind::ALL.len() as i32 + cols - 1) / cols;
+    let mut c = Canvas::new(cols * cell_w + 8, rows * cell_h + 8);
     checker(&mut c, 8);
     for (i, k) in EffectKind::ALL.iter().enumerate() {
         let mut fx = Fx::new();
         fx.spawn(*k, lw as f32 / 2.0, lh as f32 / 2.0 + 6.0, lw, lh);
         let t = match k {
-            EffectKind::Snow | EffectKind::Rain => 2.0,
+            EffectKind::Snow | EffectKind::Rain | EffectKind::Leaves => 2.0,
+            EffectKind::Fireworks => 0.75,
+            EffectKind::Rainbow => 0.9,
+            EffectKind::Zap => 0.05,
+            EffectKind::Fireflies | EffectKind::Signal => 0.6,
+            EffectKind::Bubbles | EffectKind::MusicNotes => 0.5,
             EffectKind::Zzz => 1.5,
             EffectKind::Confetti | EffectKind::Sparklers => 0.45,
             EffectKind::Hearts => 0.6,

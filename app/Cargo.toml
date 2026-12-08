@@ -14,9 +14,26 @@ serde_json.workspace = true
 tokio.workspace = true
 font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+tracing-appender = "0.2"
+# the settings window runs in its own process (rustpaw --settings), so egui's memory is only
+# used while it is open
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+# self-update from GitHub Releases (signed with the packager's key)
+cargo-packager-updater = { version = "0.2", default-features = false, features = ["native-tls"] }
+semver = "1"
+dhat = { version = "0.3", optional = true }
+
+[features]
+# heap profiling: cargo run --release --features dhat-heap (writes dhat-heap.json on quit)
+dhat-heap = ["dep:dhat"]
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
 
 [package.metadata.packager]
 product-name = "Rustpaw"
@@ -26,3 +43,12 @@ description = "A pixel-art desktop cat that does small jobs for you."
 before-packaging-command = "cargo build --release"
 formats = ["wix", "nsis"]
 icons = ["assets/rustpaw.ico"]
+out-dir = "../target/packages"
+
+[package.metadata.packager.windows]
+# signs rustpaw.exe and the installers when a certificate is configured (see scripts/sign.ps1)
+sign-command = "powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/sign.ps1 %1"
+
+[package.metadata.packager.wix]
+# a stable upgrade code, so new MSIs replace old installs
+upgrade-code = "6f1c2b3e-8f4a-4f0e-9a51-2a7c0d5e9b31"

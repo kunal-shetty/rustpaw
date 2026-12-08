@@ -62,6 +62,8 @@ impl Layout {
 
 pub struct Bubble {
     pub lines: Vec<String>,
+    /// Physical x range of the window that is on screen; the bubble keeps inside it.
+    pub bounds: (i32, i32),
 }
 
 impl Bubble {
@@ -71,7 +73,7 @@ impl Bubble {
         if lines.len() > 2 {
             None
         } else {
-            Some(Bubble { lines })
+            Some(Bubble { lines, bounds: (0, i32::MAX) })
         }
     }
     pub fn max_chars(layout: &Layout) -> usize {
@@ -151,16 +153,20 @@ fn draw_bubble(c: &mut Canvas, layout: &Layout, b: &Bubble, asleep: bool) {
     let u = ts.max(2);
     let pad = 6 * ts;
     let line_h = 10 * ts;
-    let tw = b.lines.iter().map(|l| l.chars().count() as i32).max().unwrap_or(1) * GLYPH_ADV * ts;
-    let w = tw + pad * 2;
-    let h = b.lines.len() as i32 * line_h + pad * 2 - 2 * ts;
     let pw = c.w;
+    let (lo, hi) = (b.bounds.0.max(0), b.bounds.1.min(pw));
+    // near a screen edge, re-wrap narrower so the whole bubble stays on screen
+    let fit = ((hi - lo - pad * 2 - u) / (GLYPH_ADV * ts)).max(8) as usize;
+    let lines: Vec<String> = if b.lines.iter().any(|l| l.chars().count() > fit) { wrap(&b.lines.join(" "), fit) } else { b.lines.clone() };
+    let tw = lines.iter().map(|l| l.chars().count() as i32).max().unwrap_or(1) * GLYPH_ADV * ts;
+    let w = tw + pad * 2;
+    let h = lines.len() as i32 * line_h + pad * 2 - 2 * ts;
     let head_top = (layout.lh - FOOT - S + 2) * layout.scale;
     let tail_h = 4 * u;
     let lift = if asleep { -8 * layout.scale } else { 0 };
     let y = (head_top - h - tail_h + lift).max(0);
     let cx = pw / 2;
-    let x = (cx - w / 2).clamp(0, (pw - w - u).max(0));
+    let x = (cx - w / 2).clamp(lo, (hi - w - u).max(lo));
     c.pixel_box(x, y, w, h, u, ui::PAPER, ui::INK);
     // tail
     for i in 0..4 {
@@ -169,7 +175,7 @@ fn draw_bubble(c: &mut Canvas, layout: &Layout, b: &Bubble, asleep: bool) {
         c.fill(tx - u, y + h - u + i * u, tw + 2 * u, u, ui::INK);
         c.fill(tx, y + h - u + i * u, tw, u, ui::PAPER);
     }
-    for (i, line) in b.lines.iter().enumerate() {
+    for (i, line) in lines.iter().enumerate() {
         c.text(x + pad, y + pad + i as i32 * line_h, line, ts, ui::INK);
     }
 }
@@ -187,6 +193,21 @@ mod tests {
         }
         let l = Layout::new(3, 1.0);
         assert!(Bubble::fit(&"long words here ".repeat(20), &l).is_none());
+    }
+
+    #[test]
+    fn bubble_stays_on_screen_at_the_edge() {
+        let l = Layout::new(3, 1.0);
+        let (pw, ph) = l.phys();
+        let mut b = Bubble::fit("Hi! I'm Rusty. I do small jobs for you.", &l).unwrap();
+        // only the left 420 physical pixels of the window are on the monitor
+        b.bounds = (0, 420);
+        let mut c = Canvas::new(pw, ph);
+        draw_bubble(&mut c, &l, &b, false);
+        let drawn_past = (0..ph).any(|y| (420..pw).any(|x| c.get(x, y) != 0));
+        assert!(!drawn_past, "bubble drawn off screen");
+        let drawn = (0..ph).any(|y| (0..420).any(|x| c.get(x, y) != 0));
+        assert!(drawn);
     }
 
     #[test]

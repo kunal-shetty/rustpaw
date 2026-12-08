@@ -22,6 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_SUMMON: u32 = WM_APP + 3;
+/// Sent by the settings window after it saves: reload config.toml.
+pub const WM_APP_RELOAD: u32 = WM_APP + 4;
+/// Sent by the settings window: clear history, the activity log and stats.
+pub const WM_APP_CLEAR: u32 = WM_APP + 5;
 const HOTKEY_ID: i32 = 1;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +44,16 @@ pub enum WinEvent {
     PanelInactive,
     TaskbarCreated,
     DisplayChanged,
+    /// The PC is going to sleep (false) or woke up (true).
+    Power { resumed: bool },
+    /// The session was locked (true) or unlocked (false).
+    Session { locked: bool },
+    /// The settings window saved: reload config.
+    Reload,
+    /// The settings window asked to clear history.
+    ClearHistory,
+    /// Windows is signing out or shutting down: this is a clean exit.
+    EndSession,
 }
 
 thread_local! {
@@ -62,6 +76,26 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_HOTKEY if wp.0 as i32 == HOTKEY_ID => push(WinEvent::Hotkey),
         WM_APP_WAKE => push(WinEvent::Wake),
         WM_APP_SUMMON => push(WinEvent::Summon),
+        WM_APP_RELOAD => push(WinEvent::Reload),
+        WM_APP_CLEAR => push(WinEvent::ClearHistory),
+        WM_ENDSESSION if wp.0 != 0 => {
+            // the process may be killed before the queue is read: mark the clean exit now
+            crate::session_end();
+            push(WinEvent::EndSession);
+        }
+        WM_POWERBROADCAST => {
+            match wp.0 as u32 {
+                PBT_APMSUSPEND => push(WinEvent::Power { resumed: false }),
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => push(WinEvent::Power { resumed: true }),
+                _ => {}
+            }
+            return LRESULT(1);
+        }
+        WM_WTSSESSION_CHANGE => match wp.0 as u32 {
+            WTS_SESSION_LOCK => push(WinEvent::Session { locked: true }),
+            WTS_SESSION_UNLOCK => push(WinEvent::Session { locked: false }),
+            _ => {}
+        },
         WM_APP_TRAY => {
             let ev = (lp.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
@@ -365,6 +399,51 @@ pub fn monitor_at(x: i32, y: i32) -> Monitor {
     }
 }
 
+/// Is (x, y) on any connected monitor? (False after the cat's monitor was unplugged.)
+pub fn on_some_monitor(x: i32, y: i32) -> bool {
+    unsafe { !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+
+/// The primary monitor (the one at 0,0).
+pub fn primary_monitor() -> Monitor {
+    monitor_at(0, 0)
+}
+
+/// Ask Windows to tell us about lock/unlock (WM_WTSSESSION_CHANGE).
+pub fn watch_session(hwnd: HWND) {
+    unsafe {
+        let _ = windows::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(hwnd, windows::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION);
+    }
+}
+
+/// Start another copy of rustpaw.exe with `args` (the settings window, a restart).
+pub fn spawn_self(args: &[&str]) -> bool {
+    match std::env::current_exe() {
+        Ok(exe) => std::process::Command::new(exe).args(args).spawn().is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// From the settings process: ask the running cat to clear history.
+pub fn notify_running_clear() -> bool {
+    unsafe {
+        match FindWindowW(w!("RustpawOverlay"), PCWSTR::null()) {
+            Ok(h) => PostMessageW(Some(h), WM_APP_CLEAR, WPARAM(0), LPARAM(0)).is_ok(),
+            Err(_) => false,
+        }
+    }
+}
+
+/// From the settings process: tell the running cat to reload its config.
+pub fn notify_running_reload() -> bool {
+    unsafe {
+        match FindWindowW(w!("RustpawOverlay"), PCWSTR::null()) {
+            Ok(h) => PostMessageW(Some(h), WM_APP_RELOAD, WPARAM(0), LPARAM(0)).is_ok(),
+            Err(_) => false,
+        }
+    }
+}
+
 /// The virtual desktop: (left, top, right, bottom).
 pub fn virtual_screen() -> (i32, i32, i32, i32) {
     unsafe {
@@ -629,18 +708,28 @@ impl Waker {
 }
 
 /// Single instance: returns false if Rustpaw is already running (and asks it to open the bar).
-pub fn claim_single_instance() -> bool {
-    unsafe {
-        let _m = windows::Win32::System::Threading::CreateMutexW(None, true, w!("Local\\RustpawSingleInstance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(h) = FindWindowW(w!("RustpawOverlay"), PCWSTR::null()) {
-                let _ = PostMessageW(Some(h), WM_APP_SUMMON, WPARAM(0), LPARAM(0));
+/// After a crash the restarted copy waits up to `wait_ms` for the old one to finish dying.
+pub fn claim_single_instance(wait_ms: u32) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms as u64);
+    loop {
+        unsafe {
+            let m = windows::Win32::System::Threading::CreateMutexW(None, true, w!("Local\\RustpawSingleInstance"));
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                // keep the mutex for the life of the process
+                std::mem::forget(m);
+                return true;
             }
-            return false;
+            if let Ok(h) = m {
+                let _ = CloseHandle(h);
+            }
+            if std::time::Instant::now() >= deadline {
+                if let Ok(h) = FindWindowW(w!("RustpawOverlay"), PCWSTR::null()) {
+                    let _ = PostMessageW(Some(h), WM_APP_SUMMON, WPARAM(0), LPARAM(0));
+                }
+                return false;
+            }
         }
-        // keep the mutex for the life of the process
-        std::mem::forget(_m);
-        true
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 

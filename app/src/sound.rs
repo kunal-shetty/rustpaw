@@ -92,10 +92,36 @@ pub fn pop() -> Vec<u8> {
     wav(&s)
 }
 
+/// A bright two-note "ding" for glints and pickups.
+pub fn ding() -> Vec<u8> {
+    use std::f32::consts::TAU;
+    let s = synth(0.45, |t, _| {
+        let a = (t * 1568.0 * TAU).sin() * (-t * 9.0).exp();
+        let b = if t > 0.06 { ((t - 0.06) * 2093.0 * TAU).sin() * (-(t - 0.06) * 8.0).exp() } else { 0.0 };
+        (a * 0.6 + b) * 0.16
+    });
+    wav(&s)
+}
+
+/// Filtered noise sweeping up then down: poofs and portals.
+pub fn whoosh() -> Vec<u8> {
+    let mut rng = fx::Rng::new(4242);
+    let mut lp = 0.0f32;
+    let s = synth(0.35, |_, p| {
+        let noise = rng.f() * 2.0 - 1.0;
+        let cut = 0.02 + 0.25 * (p * std::f32::consts::PI).sin();
+        lp += (noise - lp) * cut;
+        lp * 0.5 * env(p, 0.25, 0.5)
+    });
+    wav(&s)
+}
+
 static MEOW: OnceLock<Vec<u8>> = OnceLock::new();
 static PURR: OnceLock<Vec<u8>> = OnceLock::new();
 static CHIME: OnceLock<Vec<u8>> = OnceLock::new();
 static POP: OnceLock<Vec<u8>> = OnceLock::new();
+static DING: OnceLock<Vec<u8>> = OnceLock::new();
+static WHOOSH: OnceLock<Vec<u8>> = OnceLock::new();
 
 pub fn play(s: Sound) {
     let data: &'static [u8] = match s {
@@ -103,6 +129,8 @@ pub fn play(s: Sound) {
         Sound::Purr => PURR.get_or_init(purr),
         Sound::Chime => CHIME.get_or_init(chime),
         Sound::Pop => POP.get_or_init(pop),
+        Sound::Ding => DING.get_or_init(ding),
+        Sound::Whoosh => WHOOSH.get_or_init(whoosh),
     };
     #[cfg(windows)]
     unsafe {
@@ -117,7 +145,7 @@ pub fn play(s: Sound) {
 mod tests {
     #[test]
     fn wavs_are_well_formed() {
-        for w in [super::meow(), super::purr(), super::chime(), super::pop()] {
+        for w in [super::meow(), super::purr(), super::chime(), super::pop(), super::ding(), super::whoosh()] {
             assert_eq!(&w[0..4], b"RIFF");
             assert_eq!(u32::from_le_bytes([w[40], w[41], w[42], w[43]]) as usize, w.len() - 44);
         }

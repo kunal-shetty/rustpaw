@@ -1,24 +1,36 @@
 //! The UI thread: owns the cat, its window, the panels and the tray, and talks to the brain
 //! over channels. It never waits on the network.
 
+mod onboard;
+
 use crate::canvas::Canvas;
 use crate::cat::{At, Cat, Out, Sound, World};
-use crate::panel::{self, Action, Bar, Button, Confirm, Key, Kind, Reply};
+use crate::panel::{self, Action, Bar, BarMode, Button, Choice, Confirm, Key, Kind, Reply};
+use crate::updater::Found;
 use crate::render::{self, Bubble, Layout, Timers};
 use crate::sprites::{self, Anim, Sheet};
 use crate::win::{self, Layered, MenuItem, Tray, WinEvent};
 use brain::{Config, Mood, Request, UiCommand, UiEvent};
 use fx::{EffectKind, Frame, Fx};
 use std::collections::VecDeque;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
+/// Timers use the wall clock, so they still fire on time after the PC sleeps.
 struct Timer {
-    ends: Instant,
+    ends: SystemTime,
     total: f32,
     message: String,
+}
+
+/// What an open choice panel is for.
+enum ChoiceFor {
+    /// The brain's clarifying question; the options are sent back as text.
+    Ask(Vec<String>),
+    /// A step of the first-run introduction.
+    Onboard(onboard::Step),
 }
 
 struct Drag {
@@ -40,6 +52,8 @@ struct Sig {
     anim: (Anim, usize),
     facing: bool,
     bubble: u64,
+    /// The part of the window on screen, so the bubble stays readable at a screen edge.
+    bubble_bounds: (i32, i32),
     timer: i32,
     critter: Option<(i32, i32, usize)>,
     layout: Layout,
@@ -80,6 +94,24 @@ pub struct App {
     next_raise: f32,
     snowing: bool,
     quit: bool,
+    /// The session is locked: no drawing, no cursor polling.
+    locked: bool,
+    waker: win::Waker,
+    /// The brain is waiting for an answer to a question.
+    pending_ask: Option<oneshot::Sender<Option<String>>>,
+    choice_for: Option<ChoiceFor>,
+    onboarding: Option<onboard::Onboarding>,
+    update_tx: Sender<Found>,
+    update_rx: Receiver<Found>,
+    /// A verified update waiting for a quiet moment.
+    pending_update: Option<Box<cargo_packager_updater::Update>>,
+    update_manual: bool,
+    next_update_check: f32,
+    next_ram_log: f32,
+    /// When the night-time fireflies stop (None: not this nap yet).
+    fireflies_until: Option<f32>,
+    /// Recent pets (app clock), for the purring song.
+    pets: Vec<f32>,
 }
 
 fn month() -> u32 {
@@ -87,8 +119,23 @@ fn month() -> u32 {
     chrono::Local::now().month()
 }
 
+/// The weather that falls while Rusty is calm, by month.
+fn seasonal_weather(month: u32) -> Option<EffectKind> {
+    match month {
+        10 | 11 => Some(EffectKind::Leaves),
+        12 => Some(EffectKind::Snow),
+        _ => None,
+    }
+}
+
+fn is_night() -> bool {
+    use chrono::Timelike;
+    let h = chrono::Local::now().hour();
+    !(6..20).contains(&h)
+}
+
 impl App {
-    pub fn new(cfg: Config, store: Arc<brain::store::Store>, req: UnboundedSender<Request>, rx: Receiver<UiEvent>, overlay: Layered) -> App {
+    pub fn new(cfg: Config, store: Arc<brain::store::Store>, req: UnboundedSender<Request>, rx: Receiver<UiEvent>, overlay: Layered, waker: win::Waker, restarted: bool) -> App {
         let (cx, cy) = win::cursor_pos();
         let mon = win::monitor_at(cx, cy);
         let scale = (cfg.cat.size.clamp(2, 5) as f32 * mon.dpi_scale).round() as i32;
@@ -101,6 +148,7 @@ impl App {
         let hicon = win::make_icon(&icon.color, icon.w, icon.h).unwrap_or_default();
         let tray = Tray::add(overlay.hwnd, hicon, "Rustpaw: Rusty the cat");
         let now = Instant::now();
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
         let mut app = App {
             cfg,
             store,
@@ -135,6 +183,20 @@ impl App {
             next_raise: 5.0,
             snowing: false,
             quit: false,
+            locked: false,
+            waker,
+            pending_ask: None,
+            choice_for: None,
+            onboarding: None,
+            update_tx,
+            update_rx,
+            pending_update: None,
+            update_manual: false,
+            // first update check a minute after start, then daily
+            next_update_check: 60.0,
+            next_ram_log: 30.0,
+            fireflies_until: None,
+            pets: Vec::new(),
         };
         let hk = app.cfg.hotkey.clone();
         if !win::register_hotkey(app.overlay.hwnd, &hk) {
@@ -144,13 +206,17 @@ impl App {
             } else {
                 app.say("I couldn't get a hotkey. Click the tray icon to talk to me.", 6.0);
             }
-        } else if brain::secrets::api_key().is_none() {
-            app.say(&format!("Hi, I'm Rusty! Press {hk} to talk to me."), 6.0);
-        } else {
+        } else if restarted {
+            app.say("Oops, I tripped. I'm back!", 4.0);
+        } else if app.store.meta("onboarded").is_some() {
             app.say("Meow! I'm here.", 2.5);
         }
-        app.spawn_fx(EffectKind::Poof, At::Center);
         app.overlay.show(false);
+        if app.store.meta("onboarded").is_none() && !restarted {
+            app.start_onboarding();
+        } else {
+            app.spawn_fx(EffectKind::Poof, At::Center);
+        }
         app
     }
 
@@ -176,6 +242,9 @@ impl App {
     }
 
     fn timeout_ms(&self) -> u32 {
+        if self.locked {
+            return 1000; // only timers matter while the screen is locked
+        }
         let mut next: f32 = 1.0 / 30.0; // the 30 Hz cursor check
         if self.drag.is_some() {
             next = 1.0 / 60.0;
@@ -199,6 +268,44 @@ impl App {
         let (x, y) = self.layout.anchor(at, self.cat.facing_left, (self.cat.x, self.cat.y));
         self.fx.spawn(k, x, y, self.layout.lw, self.layout.lh);
         self.fx_active = true;
+        // effect sounds
+        let sound = match k {
+            EffectKind::Glint | EffectKind::PickupPop | EffectKind::CoinSpin => Some(Sound::Ding),
+            EffectKind::Poof | EffectKind::PortalSwirl => Some(Sound::Whoosh),
+            _ => None,
+        };
+        if let Some(snd) = sound {
+            if self.sounds_on() {
+                crate::sound::play(snd);
+            }
+        }
+    }
+
+    /// Show streamed text in the bubble: the whole of it if it fits, else its tail.
+    fn say_partial(&mut self, text: &str) {
+        let max = Bubble::max_chars(&self.layout) * 2 - 4;
+        let n = text.chars().count();
+        let shown = if n > max { format!("...{}", text.chars().skip(n - max + 3).collect::<String>()) } else { text.to_string() };
+        if let Some(b) = Bubble::fit(&shown, &self.layout) {
+            self.bubble_seq += 1;
+            self.bubble = Some((b, self.clock + 30.0, self.bubble_seq));
+            self.cat.say_for(1.0);
+        }
+    }
+
+    /// Put the cat back on a screen if its monitor went away.
+    fn ensure_on_screen(&mut self) {
+        if win::on_some_monitor(self.cat.x as i32, (self.cat.y - 8.0) as i32) {
+            return;
+        }
+        let mon = win::primary_monitor();
+        let x = (mon.work.right - 220 * mon.dpi_scale as i32) as f32;
+        brain::log(&format!("cat was off screen at {:.0},{:.0}; moving it to {x:.0}", self.cat.x, self.cat.y));
+        self.perch_hwnd = None;
+        self.cat.teleport(x, mon.work.bottom as f32);
+        self.relayout();
+        self.last_sig = None;
+        self.spawn_fx(EffectKind::Poof, At::Center);
     }
 
     fn say(&mut self, text: &str, secs: f32) {
@@ -213,7 +320,7 @@ impl App {
     }
 
     fn handle_cat_out(&mut self) {
-        let outs: Vec<Out> = self.cat.out.drain(..).collect();
+        let outs: Vec<Out> = std::mem::take(&mut self.cat.out);
         for o in outs {
             match o {
                 Out::Fx(k, at) => self.spawn_fx(k, at),
@@ -236,7 +343,8 @@ impl App {
             right: vr as f32,
             cursor: (self.cursor_prev.0 as f32, self.cursor_prev.1 as f32),
             cursor_speed: self.cursor_speed,
-            idle_input_secs: win::idle_secs(),
+            // no napping mid-introduction or while a panel waits for the user
+            idle_input_secs: if self.onboarding.is_some() || self.panel.is_some() { 0.0 } else { win::idle_secs() },
             quiet: self.cfg.is_quiet_now(),
             chase_cursor: self.cfg.cat.chase_cursor,
             wander: self.cfg.cat.wander,
@@ -290,6 +398,21 @@ impl App {
         let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
         self.clock += dt;
+
+        if self.clock > self.next_ram_log {
+            self.next_ram_log = self.clock + 600.0;
+            if let Some(mb) = brain::os::process_ram_mb() {
+                brain::log(&format!("ram {mb:.1} MB, fx {}, timers {}", self.fx_active, self.timers.len()));
+            }
+        }
+        self.update_tick();
+        if self.locked {
+            self.fire_timers();
+            return;
+        }
+        if self.onboarding.is_some() {
+            self.onboard_tick();
+        }
 
         // 30 Hz cursor check: speed, hit-testing, dragging
         if self.clock >= self.next_poll || self.drag.is_some() {
@@ -356,28 +479,7 @@ impl App {
             }
         }
 
-        // timers
-        let nowi = Instant::now();
-        let mut fired = Vec::new();
-        self.timers.retain(|t| {
-            if nowi >= t.ends {
-                fired.push(t.message.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for msg in fired {
-            self.cat.wake();
-            self.spawn_fx(EffectKind::Exclaim, At::Head);
-            self.spawn_fx(EffectKind::Hearts, At::Head);
-            if self.cfg.sounds {
-                // timers ring even in quiet hours: the user asked for them
-                crate::sound::play(Sound::Chime);
-                crate::sound::play(Sound::Meow);
-            }
-            self.say(&format!("Meow! {msg}"), 8.0);
-        }
+        self.fire_timers();
 
         // bubble expiry
         if let Some((_, until, _)) = &self.bubble {
@@ -386,16 +488,31 @@ impl App {
             }
         }
 
-        // seasonal snow while the cat is calm
+        // seasonal weather while the cat is calm: leaves in autumn, snow in December
         let calm = !self.cat.busy() && !self.cat.thinking && !(self.cat.is_asleep() && self.cat.next_frame_in().is_none());
-        let want_snow = self.cfg.seasonal && month() == 12 && calm && !self.cfg.is_quiet_now();
-        if want_snow != self.snowing {
-            self.snowing = want_snow;
-            if want_snow {
-                self.fx.spawn(EffectKind::Snow, 0.0, 0.0, self.layout.lw, self.layout.lh);
-            } else {
-                self.fx.stop(EffectKind::Snow);
+        let weather = seasonal_weather(month());
+        let want_weather = self.cfg.seasonal && weather.is_some() && calm && !self.cfg.is_quiet_now();
+        if want_weather != self.snowing {
+            self.snowing = want_weather;
+            if let Some(k) = weather {
+                if want_weather {
+                    self.fx.spawn(k, 0.0, 0.0, self.layout.lw, self.layout.lh);
+                } else {
+                    self.fx.stop(k);
+                }
             }
+        }
+
+        // fireflies for the first minute of a nap after dark
+        if self.cat.is_asleep() {
+            if self.fireflies_until.is_none() && is_night() && !self.locked {
+                self.fireflies_until = Some(self.clock + 60.0);
+                self.spawn_fx(EffectKind::Fireflies, At::Head);
+            } else if self.fireflies_until.is_some_and(|u| self.clock > u) && self.fx.running(EffectKind::Fireflies) {
+                self.fx.stop(EffectKind::Fireflies);
+            }
+        } else if self.fireflies_until.take().is_some() {
+            self.fx.stop(EffectKind::Fireflies);
         }
 
         if self.fx.is_active() {
@@ -438,18 +555,102 @@ impl App {
         self.render(was_active);
     }
 
+    fn fire_timers(&mut self) {
+        let nowi = SystemTime::now();
+        let mut fired = Vec::new();
+        self.timers.retain(|t| {
+            if nowi >= t.ends {
+                fired.push(t.message.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for msg in fired {
+            self.cat.wake();
+            self.spawn_fx(EffectKind::Exclaim, At::Head);
+            self.spawn_fx(EffectKind::Hearts, At::Head);
+            if self.cfg.sounds {
+                // timers ring even in quiet hours: the user asked for them
+                crate::sound::play(Sound::Chime);
+                crate::sound::play(Sound::Meow);
+            }
+            self.say(&format!("Meow! {msg}"), 8.0);
+        }
+    }
+
+    // ---------------- updates ----------------
+
+    fn check_updates(&mut self, manual: bool) {
+        self.update_manual = manual;
+        let waker = self.waker;
+        crate::updater::check_in_background(self.cfg.updates.channel.clone(), self.update_tx.clone(), move || waker.wake());
+    }
+
+    fn update_tick(&mut self) {
+        if self.clock > self.next_update_check {
+            self.next_update_check = self.clock + 24.0 * 3600.0;
+            if self.cfg.updates.auto_update && crate::updater::pubkey().is_some() {
+                self.check_updates(false);
+            }
+        }
+        while let Ok(found) = self.update_rx.try_recv() {
+            match found {
+                Found::Update(u) => {
+                    let v = u.version.clone();
+                    if self.update_manual || !self.cfg.updates.auto_update {
+                        self.say(&format!("Version {v} is out! Installing it now; I'll be right back."), 5.0);
+                        self.pending_update = Some(u);
+                        self.install_update_now();
+                    } else {
+                        brain::log(&format!("update {v} ready; installing at the next quiet moment"));
+                        self.pending_update = Some(u);
+                    }
+                }
+                Found::UpToDate if self.update_manual => self.say(&format!("I'm up to date (v{}).", env!("CARGO_PKG_VERSION")), 4.0),
+                Found::Unavailable(e) if self.update_manual => self.say(&format!("No update: {e}."), 5.0),
+                _ => {}
+            }
+            self.update_manual = false;
+        }
+        // auto-install when nobody is using the PC or the cat
+        if self.pending_update.is_some() && win::idle_secs() > 180.0 && !self.cat.busy() && self.panel.is_none() && self.timers.is_empty() && self.thinking_since.is_none() {
+            self.install_update_now();
+        }
+    }
+
+    fn install_update_now(&mut self) {
+        let Some(u) = self.pending_update.take() else { return };
+        brain::log(&format!("installing update {}", u.version));
+        crate::session_end();
+        let _ = std::thread::Builder::new().name("update-install".into()).spawn(move || {
+            // on success the installer takes over and this process exits
+            if let Err(e) = crate::updater::install(&u) {
+                brain::log(&format!("update failed: {e}"));
+            }
+        });
+    }
+
     fn render(&mut self, fx_was_active: bool) {
         let timers = self.timer_view();
+        let pos = self.layout.window_pos(self.cat.x, self.cat.y);
+        let mut bubble_bounds = (0, 0);
+        if let Some(b) = self.bubble.as_mut() {
+            let mon = win::monitor_at(self.cat.x as i32, (self.cat.y - 8.0) as i32);
+            let pw = self.layout.lw * self.layout.scale;
+            bubble_bounds = ((mon.work.left - pos.0).clamp(0, pw), (mon.work.right - pos.0).clamp(0, pw));
+            b.0.bounds = bubble_bounds;
+        }
         let sig = Sig {
             anim: self.cat.anim(),
             facing: self.cat.facing_left,
             bubble: self.bubble.as_ref().map(|b| b.2).unwrap_or(0),
+            bubble_bounds,
             timer: timers.soonest.map(|l| (l * 30.0) as i32).unwrap_or(-1) + timers.count as i32 * 100,
             critter: self.cat.critter.map(|c| (c.x as i32, c.y as i32, (c.t * 8.0) as usize)),
             layout: self.layout,
             ground: self.cat.perch.is_none() && !matches!(self.cat.state, crate::cat::State::Hop { .. } | crate::cat::State::Fall { .. } | crate::cat::State::Dragged),
         };
-        let pos = self.layout.window_pos(self.cat.x, self.cat.y);
         let content_changed = self.fx_active || fx_was_active || self.last_sig.as_ref() != Some(&sig);
         if content_changed {
             render::draw(
@@ -478,7 +679,7 @@ impl App {
 
     fn timer_view(&self) -> Timers {
         let soonest = self.timers.iter().min_by_key(|t| t.ends).map(|t| {
-            let left = t.ends.saturating_duration_since(Instant::now()).as_secs_f32();
+            let left = t.ends.duration_since(SystemTime::now()).unwrap_or_default().as_secs_f32();
             (1.0 - left / t.total.max(1.0)).clamp(0.0, 1.0)
         });
         Timers { soonest, count: self.timers.len() }
@@ -530,7 +731,8 @@ impl App {
             }
             WinEvent::PanelClick { x, y } => self.panel_click(x, y),
             WinEvent::PanelInactive => {
-                let close = matches!(self.panel.as_ref().map(|p| &p.kind), Some(Kind::Bar(b)) if b.submitted.is_none()) || matches!(self.panel.as_ref().map(|p| &p.kind), Some(Kind::Reply(_)));
+                // questions and the intro stay open until answered
+                let close = matches!(self.panel.as_ref().map(|p| &p.kind), Some(Kind::Bar(b)) if b.submitted.is_none() && b.mode == BarMode::Command) || matches!(self.panel.as_ref().map(|p| &p.kind), Some(Kind::Reply(_)));
                 if close {
                     self.close_panel();
                 }
@@ -538,7 +740,50 @@ impl App {
             WinEvent::TaskbarCreated => self.tray.readd("Rustpaw: Rusty the cat"),
             WinEvent::DisplayChanged => {
                 self.relayout();
+                self.ensure_on_screen();
                 self.last_sig = None;
+            }
+            WinEvent::Power { resumed } => {
+                brain::log(if resumed { "resumed from sleep" } else { "going to sleep" });
+                if resumed {
+                    self.last = Instant::now();
+                    self.relayout();
+                    self.ensure_on_screen();
+                    self.tray.readd("Rustpaw: Rusty the cat");
+                    if !win::register_hotkey(self.overlay.hwnd, &self.cfg.hotkey) {
+                        brain::log("hotkey lost after resume");
+                    }
+                    self.overlay.raise();
+                    self.last_sig = None;
+                } else {
+                    self.cat.sleep_now();
+                    self.handle_cat_out();
+                }
+            }
+            WinEvent::Session { locked } => {
+                brain::log(if locked { "session locked" } else { "session unlocked" });
+                self.locked = locked;
+                if locked {
+                    self.fx.stop_all();
+                    self.snowing = false;
+                    self.cat.sleep_now();
+                    self.handle_cat_out();
+                } else {
+                    self.last = Instant::now();
+                    self.relayout();
+                    self.ensure_on_screen();
+                    self.overlay.raise();
+                    self.last_sig = None;
+                }
+            }
+            WinEvent::Reload => self.reload(),
+            WinEvent::ClearHistory => {
+                let _ = self.req.send(Request::ClearHistory);
+                self.say("History cleared.", 2.0);
+            }
+            WinEvent::EndSession => {
+                brain::log("Windows is signing out");
+                self.quit = true;
             }
         }
     }
@@ -546,6 +791,12 @@ impl App {
     fn pet(&mut self) {
         self.cat.pet();
         self.handle_cat_out();
+        // keep petting and he starts to sing
+        self.pets.retain(|t| self.clock - t < 4.0);
+        self.pets.push(self.clock);
+        if self.pets.len() == 3 {
+            self.spawn_fx(EffectKind::MusicNotes, At::Head);
+        }
         // seasonal petting effects
         match month() {
             10 | 11 => self.spawn_fx(EffectKind::Sparklers, At::Feet),
@@ -575,10 +826,24 @@ impl App {
                 self.confirms.push_back((title, lines, reply));
                 self.show_next_confirm();
             }
+            UiEvent::Partial(text) => {
+                self.thinking_since = None;
+                self.finish_submitted_bar();
+                self.cat.set_thinking(false);
+                self.say_partial(&text);
+                self.handle_cat_out();
+            }
+            UiEvent::Ask { question, options, reply } => {
+                self.thinking_since = None;
+                self.cat.set_thinking(false);
+                self.handle_cat_out();
+                self.ask(question, options, reply);
+            }
             UiEvent::Reply { text, mood } => {
                 self.thinking_since = None;
                 self.finish_submitted_bar();
                 self.cat.set_thinking(false);
+                self.onboard_on_reply();
                 let secs = (2.5 + text.chars().count() as f32 * 0.06).min(9.0);
                 self.say(&text, secs);
                 match mood {
@@ -589,7 +854,7 @@ impl App {
                 self.handle_cat_out();
             }
             UiEvent::Timer { seconds, message } => {
-                self.timers.push(Timer { ends: Instant::now() + Duration::from_secs(seconds), total: seconds as f32, message });
+                self.timers.push(Timer { ends: SystemTime::now() + Duration::from_secs(seconds), total: seconds as f32, message });
                 self.spawn_fx(EffectKind::SparkleBurst, At::Feet);
             }
             UiEvent::Ui(cmd) => self.ui_command(cmd),
@@ -630,17 +895,60 @@ impl App {
                 self.relayout();
                 self.spawn_fx(EffectKind::Poof, At::Center);
             }
-            UiCommand::OpenSettings => win::open_in_editor(&brain::config::config_path()),
+            UiCommand::OpenSettings => self.open_settings(),
             UiCommand::Quit => self.dismiss(),
+            UiCommand::Intro => self.start_onboarding(),
+            UiCommand::CheckUpdate => {
+                self.say("Checking for a new version...", 3.0);
+                self.check_updates(true);
+            }
             UiCommand::Effect(k) => {
                 let at = match k {
                     EffectKind::PawRipple | EffectKind::Shockwave | EffectKind::Sparklers => At::Feet,
                     EffectKind::PortalSwirl | EffectKind::Glint | EffectKind::CoinSpin => At::Front,
-                    EffectKind::Snow | EffectKind::Rain => At::World(0.0, 0.0),
+                    EffectKind::Snow | EffectKind::Rain | EffectKind::Leaves => At::World(0.0, 0.0),
+                    EffectKind::Bubbles => At::Feet,
                     _ => At::Head,
                 };
                 self.spawn_fx(k, at);
             }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        if !win::spawn_self(&["--settings"]) {
+            win::open_in_editor(&brain::config::config_path());
+        }
+    }
+
+    /// The brain asked a question: a choice panel if it gave options, else the bar.
+    fn ask(&mut self, question: String, options: Vec<String>, reply: oneshot::Sender<Option<String>>) {
+        if let Some(old) = self.pending_ask.take() {
+            let _ = old.send(None);
+        }
+        self.pending_ask = Some(reply);
+        if self.sounds_on() {
+            crate::sound::play(Sound::Meow);
+        }
+        if options.is_empty() {
+            self.say(&question, 8.0);
+            self.close_panel();
+            self.cat.wake();
+            let bar = Bar { mode: BarMode::Answer, hint: Some(question), ..Default::default() };
+            self.open_panel(Kind::Bar(bar));
+            self.spawn_fx(EffectKind::Question, At::Head);
+        } else {
+            let mut opts = options.clone();
+            opts.truncate(4);
+            self.close_panel();
+            self.choice_for = Some(ChoiceFor::Ask(opts.clone()));
+            self.open_panel(Kind::Choice(Choice { title: "Rusty asks".into(), lines: crate::canvas::wrap(&question, panel::PANEL_CHARS), options: opts, selected: 0 }));
+        }
+    }
+
+    fn answer_ask(&mut self, answer: Option<String>) {
+        if let Some(r) = self.pending_ask.take() {
+            let _ = r.send(answer);
         }
     }
 
@@ -683,7 +991,7 @@ impl App {
                 p.win.show(true);
                 return;
             }
-            if matches!(p.kind, Kind::Confirm(_)) {
+            if matches!(p.kind, Kind::Confirm(_) | Kind::Choice(_)) {
                 p.win.show(true);
                 return;
             }
@@ -699,7 +1007,7 @@ impl App {
     }
 
     fn show_reply_panel(&mut self, text: &str) {
-        if matches!(self.panel.as_ref().map(|p| &p.kind), Some(Kind::Confirm(_))) {
+        if matches!(self.panel.as_ref().map(|p| &p.kind), Some(Kind::Confirm(_) | Kind::Choice(_))) {
             return;
         }
         self.close_panel();
@@ -708,7 +1016,7 @@ impl App {
     }
 
     fn show_next_confirm(&mut self) {
-        if matches!(self.panel.as_ref().map(|p| &p.kind), Some(Kind::Confirm(_))) {
+        if matches!(self.panel.as_ref().map(|p| &p.kind), Some(Kind::Confirm(_) | Kind::Choice(_))) {
             return;
         }
         let Some((title, lines, reply)) = self.confirms.pop_front() else { return };
@@ -754,10 +1062,21 @@ impl App {
 
     fn close_panel(&mut self) {
         if let Some(mut p) = self.panel.take() {
-            if let Kind::Confirm(c) = &mut p.kind {
-                if let Some(r) = c.reply.take() {
-                    let _ = r.send(false);
+            match &mut p.kind {
+                Kind::Confirm(c) => {
+                    if let Some(r) = c.reply.take() {
+                        let _ = r.send(false);
+                    }
                 }
+                // closing a question without answering
+                Kind::Bar(b) if b.mode == BarMode::Answer && b.submitted.is_none() => self.answer_ask(None),
+                Kind::Bar(b) if b.mode == BarMode::Secret && b.submitted.is_none() => self.onboard_skip_key(),
+                Kind::Choice(_) => match self.choice_for.take() {
+                    Some(ChoiceFor::Ask(_)) => self.answer_ask(None),
+                    Some(ChoiceFor::Onboard(step)) => self.onboard_pick(step, None),
+                    None => {}
+                },
+                _ => {}
             }
             drop(p);
         }
@@ -782,16 +1101,50 @@ impl App {
 
     fn panel_key(&mut self, k: Key) {
         let Some(p) = &mut self.panel else { return };
+        let mode = match &p.kind {
+            Kind::Bar(b) => b.mode,
+            _ => BarMode::Command,
+        };
         match p.kind.key(k) {
             Action::None => {}
             Action::Redraw => self.draw_panel(),
             Action::Close => self.close_panel(),
             Action::Answer(yes) => self.answer_confirm(yes),
-            Action::Submit(text) => {
-                p.close_at = Some(self.clock + 0.6);
-                let _ = self.req.send(Request::Command(text));
-                self.draw_panel();
+            Action::Pick(i) => self.pick(i),
+            Action::Submit(text) => match mode {
+                BarMode::Command => {
+                    p.close_at = Some(self.clock + 0.6);
+                    let _ = self.req.send(Request::Command(text));
+                    self.draw_panel();
+                }
+                BarMode::Answer => {
+                    self.answer_ask(Some(text));
+                    self.close_panel();
+                }
+                BarMode::Secret => {
+                    let _ = self.req.send(Request::Command(format!("/key {text}")));
+                    self.close_panel();
+                    self.onboard_key_sent();
+                }
+            },
+        }
+    }
+
+    /// A choice panel option was picked (None: dismissed).
+    fn pick(&mut self, i: Option<usize>) {
+        let what = self.choice_for.take();
+        // close without triggering the "dismissed" path
+        self.panel = None;
+        match what {
+            Some(ChoiceFor::Ask(opts)) => {
+                let answer = i.and_then(|i| opts.get(i).cloned());
+                self.answer_ask(answer);
             }
+            Some(ChoiceFor::Onboard(step)) => self.onboard_pick(step, i),
+            None => {}
+        }
+        if !self.confirms.is_empty() {
+            self.show_next_confirm();
         }
     }
 
@@ -801,7 +1154,13 @@ impl App {
             Kind::Confirm(_) => {
                 let hit = p.buttons.iter().find(|(bx, by, bw, bh, _)| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|b| b.4);
                 if let Some(yes) = hit {
-                    self.answer_confirm(yes);
+                    self.answer_confirm(yes == 1);
+                }
+            }
+            Kind::Choice(_) => {
+                let hit = p.buttons.iter().find(|(bx, by, bw, bh, _)| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|b| b.4);
+                if let Some(i) = hit {
+                    self.pick(Some(i));
                 }
             }
             Kind::Reply(_) => self.close_panel(),
@@ -819,6 +1178,7 @@ impl App {
         let items = vec![
             MenuItem::Item(1, format!("Talk to Rusty\t{}", self.cfg.hotkey), false),
             MenuItem::Item(2, "Undo last file change".into(), false),
+            MenuItem::Item(51, "Activity log".into(), false),
             MenuItem::Item(4, "Pet Rusty".into(), false),
             MenuItem::Item(3, if asleep { "Wake up".into() } else { "Nap time".into() }, false),
             MenuItem::Sep,
@@ -830,9 +1190,27 @@ impl App {
             MenuItem::Item(47, "Wander around".into(), self.cfg.cat.wander),
             MenuItem::Item(43, "Start with Windows".into(), win::autostart_enabled()),
             MenuItem::Sep,
-            MenuItem::Item(40, "Settings (config.toml)".into(), false),
+            MenuItem::Sub(
+                "Phone".into(),
+                vec![
+                    MenuItem::Item(54, if self.cfg.phone.device.is_empty() { "How to connect...".into() } else { format!("{} status", if self.cfg.phone.name.is_empty() { "Phone" } else { &self.cfg.phone.name }) }, false),
+                    MenuItem::Item(58, "Reconnect".into(), false),
+                ],
+            ),
+            MenuItem::Sub(
+                "Beta".into(),
+                vec![
+                    MenuItem::Item(53, "Send feedback...".into(), false),
+                    MenuItem::Item(52, "My stats".into(), false),
+                    MenuItem::Item(57, "Open logs folder".into(), false),
+                    MenuItem::Item(56, "Replay the intro".into(), false),
+                ],
+            ),
+            MenuItem::Item(50, "Settings...".into(), false),
+            MenuItem::Item(40, "Edit config.toml".into(), false),
             MenuItem::Item(41, "Reload settings".into(), false),
             MenuItem::Item(42, "Clear history".into(), false),
+            MenuItem::Item(55, "Check for updates".into(), false),
             MenuItem::Sep,
             MenuItem::Item(99, "Quit Rustpaw".into(), false),
         ];
@@ -880,6 +1258,32 @@ impl App {
             44 => self.set_cfg(|c| c.sounds = !c.sounds),
             45 => self.set_cfg(|c| c.cat.chase_cursor = !c.cat.chase_cursor),
             47 => self.set_cfg(|c| c.cat.wander = !c.cat.wander),
+            50 => self.open_settings(),
+            51 => {
+                let _ = self.req.send(Request::Command("/audit".into()));
+            }
+            52 => {
+                let _ = self.req.send(Request::Command("/stats".into()));
+            }
+            53 => {
+                self.open_bar();
+                if let Some(PanelWin { kind: Kind::Bar(b), .. }) = &mut self.panel {
+                    b.insert_str("/feedback ");
+                }
+                self.draw_panel();
+            }
+            54 => {
+                let _ = self.req.send(Request::Command(if self.cfg.phone.device.is_empty() { "/phone help".into() } else { "/phone".into() }));
+            }
+            58 => {
+                let _ = self.req.send(Request::Command("/phone connect".into()));
+            }
+            55 => {
+                self.say("Checking for a new version...", 3.0);
+                self.check_updates(true);
+            }
+            56 => self.start_onboarding(),
+            57 => win::open_in_editor(&brain::logs_dir()),
             99 => self.dismiss(),
             _ => {}
         }

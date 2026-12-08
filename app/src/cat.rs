@@ -26,6 +26,10 @@ pub enum Sound {
     Purr,
     Chime,
     Pop,
+    /// effect sound: glints and pickups
+    Ding,
+    /// effect sound: poofs and portals
+    Whoosh,
 }
 
 #[derive(Debug, PartialEq)]
@@ -283,6 +287,17 @@ impl Cat {
         }
     }
 
+    /// Put the cat somewhere else at once (its monitor was unplugged, or the intro walk-in).
+    pub fn teleport(&mut self, x: f32, y: f32) {
+        self.x = x;
+        self.y = y;
+        self.perch = None;
+        self.home = (x, y);
+        if !matches!(self.state, State::Sleep | State::Dragged) {
+            self.set(State::Idle);
+        }
+    }
+
     /// Hop onto a window's title bar at (x, y).
     pub fn hop_to(&mut self, x: f32, y: f32) {
         self.facing_left = x < self.x;
@@ -535,7 +550,7 @@ impl Cat {
                 let at = match k {
                     EffectKind::PortalSwirl | EffectKind::Glint | EffectKind::PickupPop => At::Front,
                     EffectKind::SmokePuff | EffectKind::Poof => At::Center,
-                    EffectKind::PawRipple | EffectKind::Shockwave | EffectKind::Sparklers => At::Feet,
+                    EffectKind::PawRipple | EffectKind::Shockwave | EffectKind::Sparklers | EffectKind::Bubbles => At::Feet,
                     _ => At::Head,
                 };
                 self.out.push(Out::Fx(k, at));

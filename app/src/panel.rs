@@ -12,10 +12,32 @@ pub enum Kind {
     Bar(Bar),
     Confirm(Confirm),
     Reply(Reply),
+    Choice(Choice),
+}
+
+/// What the bar's text is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BarMode {
+    /// A command for Rusty.
+    #[default]
+    Command,
+    /// An answer to Rusty's question.
+    Answer,
+    /// A secret (API key): shown as stars, never kept in history.
+    Secret,
+}
+
+/// Pick one of a few options (onboarding steps, clarifying questions).
+pub struct Choice {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub options: Vec<String>,
+    pub selected: usize,
 }
 
 #[derive(Default)]
 pub struct Bar {
+    pub mode: BarMode,
     pub input: Vec<char>,
     pub cursor: usize,
     /// what was sent, while the cat works on it
@@ -52,6 +74,8 @@ pub enum Action {
     Close,
     Submit(String),
     Answer(bool),
+    /// A choice was made (None: dismissed).
+    Pick(Option<usize>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,7 +134,7 @@ impl Bar {
             Key::Home => self.cursor = 0,
             Key::End => self.cursor = self.input.len(),
             Key::Up | Key::Down => {
-                if self.history.is_empty() {
+                if self.history.is_empty() || self.mode != BarMode::Command {
                     return Action::None;
                 }
                 let n = self.history.len().min(5);
@@ -155,6 +179,33 @@ impl Confirm {
     }
 }
 
+impl Choice {
+    pub fn key(&mut self, k: Key) -> Action {
+        let n = self.options.len().max(1);
+        match k {
+            Key::Up | Key::Left => {
+                self.selected = (self.selected + n - 1) % n;
+                Action::Redraw
+            }
+            Key::Down | Key::Right | Key::Tab => {
+                self.selected = (self.selected + 1) % n;
+                Action::Redraw
+            }
+            Key::Char(c) if c.is_ascii_digit() => {
+                let i = c.to_digit(10).unwrap() as usize;
+                if i >= 1 && i <= self.options.len() {
+                    Action::Pick(Some(i - 1))
+                } else {
+                    Action::None
+                }
+            }
+            Key::Enter | Key::Char(' ') => Action::Pick(Some(self.selected)),
+            Key::Esc => Action::Pick(None),
+            _ => Action::None,
+        }
+    }
+}
+
 impl Reply {
     pub fn key(&mut self, k: Key) -> Action {
         let max = self.lines.len().saturating_sub(PANEL_LINES);
@@ -179,12 +230,13 @@ impl Kind {
             Kind::Bar(b) => b.key(k),
             Kind::Confirm(c) => c.key(k),
             Kind::Reply(r) => r.key(k),
+            Kind::Choice(c) => c.key(k),
         }
     }
 }
 
-/// A clickable region: (x, y, w, h, answer).
-pub type Button = (i32, i32, i32, i32, bool);
+/// A clickable region: (x, y, w, h, value). Confirm: 1 = yes, 0 = no. Choice: option index.
+pub type Button = (i32, i32, i32, i32, usize);
 
 fn line_h(ts: i32) -> i32 {
     11 * ts
@@ -205,6 +257,12 @@ pub fn size(kind: &Kind, ts: i32) -> (i32, i32) {
             let w = r.lines.iter().map(|l| l.chars().count()).max().unwrap_or(20).clamp(24, PANEL_CHARS) as i32;
             let rows = r.lines.len().min(PANEL_LINES) as i32;
             (w * GLYPH_ADV * ts + pad * 2 + 4 * ts, rows * line_h(ts) + pad * 2 + 14 * ts)
+        }
+        Kind::Choice(c) => {
+            let longest = c.options.iter().map(|o| o.chars().count() + 3).chain(c.lines.iter().map(|l| l.chars().count())).chain(std::iter::once(c.title.chars().count())).max().unwrap_or(20);
+            let w = longest.clamp(26, PANEL_CHARS) as i32;
+            let rows = c.lines.len() as i32 + 1;
+            (w * GLYPH_ADV * ts + pad * 2, rows * line_h(ts) + pad * 2 + c.options.len() as i32 * (14 * ts + 3 * ts) + 10 * ts)
         }
     }
 }
@@ -242,7 +300,10 @@ pub fn draw(c: &mut Canvas, kind: &Kind, ts: i32, t: f32) -> Vec<Button> {
                     let shown: String = b.input.iter().skip(start).take(visible).collect();
                     if b.input.is_empty() {
                         let hint = b.hint.as_deref().unwrap_or("Ask Rusty... (find my resume)");
-                        c.text(input_x, y, hint, ts, ui::MUTED);
+                        let hint: String = hint.chars().take(BAR_CHARS - 3).collect();
+                        c.text(input_x, y, &hint, ts, ui::MUTED);
+                    } else if b.mode == BarMode::Secret {
+                        c.text(input_x, y, &"*".repeat(shown.chars().count()), ts, ui::INK);
                     } else {
                         c.text(input_x, y, &shown, ts, ui::INK);
                     }
@@ -252,7 +313,11 @@ pub fn draw(c: &mut Canvas, kind: &Kind, ts: i32, t: f32) -> Vec<Button> {
                     }
                 }
             }
-            let foot = "Enter send  Esc close  Up history";
+            let foot = match b.mode {
+                BarMode::Command => "Enter send  Esc close  Up history",
+                BarMode::Answer => "Enter answer  Esc skip",
+                BarMode::Secret => "Enter save (kept in the keychain)",
+            };
             let fs = (ts / 2).max(1);
             c.text(w - pad - text_width(foot, fs), h - u - 2 * ts - 10 * fs, foot, fs, ui::MUTED);
         }
@@ -279,8 +344,35 @@ pub fn draw(c: &mut Canvas, kind: &Kind, ts: i32, t: f32) -> Vec<Button> {
                 let ink = if selected { 0xFFFFFFFF } else { ui::INK };
                 c.pixel_box(bx, by, bw, bh, u, fill, ui::INK);
                 c.text(bx + (bw - text_width(label, ts)) / 2, by + (bh - 8 * ts) / 2, label, ts, ink);
-                buttons.push((bx, by, bw, bh, yes));
+                buttons.push((bx, by, bw, bh, yes as usize));
             }
+        }
+        Kind::Choice(ch) => {
+            c.pixel_box(0, 0, w, h, u, ui::PAPER, ui::INK);
+            c.fill(u, u, w - 2 * u, line_h(ts) + pad / 2, ui::ACCENT);
+            let title: String = ch.title.chars().take(PANEL_CHARS).collect();
+            c.text(pad, pad / 2 + ts, &title, ts, 0xFFFFFFFF);
+            let mut y = pad + line_h(ts) + ts;
+            for l in &ch.lines {
+                let shown: String = l.chars().take(PANEL_CHARS).collect();
+                c.text(pad, y, &shown, ts, ui::INK);
+                y += line_h(ts);
+            }
+            y += 2 * ts;
+            let bh = 14 * ts;
+            for (i, o) in ch.options.iter().enumerate() {
+                let selected = i == ch.selected;
+                let fill = if selected { ui::OK } else { ui::PAPER_DIM };
+                let ink = if selected { 0xFFFFFFFF } else { ui::INK };
+                c.pixel_box(pad, y, w - 2 * pad, bh, u, fill, ui::INK);
+                let label: String = format!("{}. {o}", i + 1).chars().take(PANEL_CHARS - 1).collect();
+                c.text(pad + 4 * ts, y + (bh - 8 * ts) / 2, &label, ts, ink);
+                buttons.push((pad, y, w - 2 * pad, bh, i));
+                y += bh + 3 * ts;
+            }
+            let fs = (ts / 2).max(1);
+            let foot = "Up/Down + Enter, or a number";
+            c.text(w - pad - text_width(foot, fs), h - pad / 2 - 8 * fs, foot, fs, ui::MUTED);
         }
         Kind::Reply(r) => {
             c.pixel_box(0, 0, w, h, u, ui::PAPER, ui::INK);
@@ -342,6 +434,25 @@ mod tests {
     }
 
     #[test]
+    fn choice_keys() {
+        let mut ch = Choice { title: "Pick".into(), lines: vec![], options: vec!["a".into(), "b".into(), "c".into()], selected: 0 };
+        assert_eq!(ch.key(Key::Up), Action::Redraw);
+        assert_eq!(ch.selected, 2);
+        assert_eq!(ch.key(Key::Enter), Action::Pick(Some(2)));
+        assert_eq!(ch.key(Key::Char('2')), Action::Pick(Some(1)));
+        assert_eq!(ch.key(Key::Char('9')), Action::None);
+        assert_eq!(ch.key(Key::Esc), Action::Pick(None));
+    }
+
+    #[test]
+    fn secret_bar_has_no_history() {
+        let mut b = Bar { mode: BarMode::Secret, history: vec!["open spotify".into()], ..Default::default() };
+        assert_eq!(b.key(Key::Up), Action::None);
+        b.insert_str("nvapi-xyz");
+        assert_eq!(b.key(Key::Enter), Action::Submit("nvapi-xyz".into()));
+    }
+
+    #[test]
     fn draws_every_kind() {
         let mut c = Canvas::new(1, 1);
         draw(&mut c, &Kind::Bar(Bar::default()), 2, 0.0);
@@ -349,5 +460,10 @@ mod tests {
         let btns = draw(&mut c, &Kind::Confirm(Confirm { title: "Move 3 items?".into(), lines: vec!["> a.png".into()], yes_selected: false, reply: None }), 2, 0.0);
         assert_eq!(btns.len(), 2);
         draw(&mut c, &Kind::Reply(Reply::new(&"word ".repeat(200))), 2, 0.0);
+        let btns = draw(&mut c, &Kind::Choice(Choice { title: "How should I think?".into(), lines: vec!["line".into()], options: vec!["Free".into(), "My key".into()], selected: 1 }), 2, 0.0);
+        assert_eq!(btns.iter().map(|b| b.4).collect::<Vec<_>>(), vec![0, 1]);
+        let mut secret = Bar { mode: BarMode::Secret, ..Default::default() };
+        secret.insert_str("nvapi");
+        draw(&mut c, &Kind::Bar(secret), 2, 0.0);
     }
 }
