@@ -25,7 +25,74 @@ pub enum Local {
     Look(String),
     /// /vision on|off (None: show the current setting).
     Vision(Option<bool>),
+    /// Something for the Android phone.
+    Phone(PhoneCmd),
+    /// /feedback <text>: goes to the beta team.
+    Feedback(String),
+    /// /audit: the log of everything Rusty changed or opened.
+    Audit,
+    /// /stats: success rate, reply time, RAM.
+    Stats,
+    /// /mode auto|byok|hosted (empty: show the current one and today's free quota).
+    Mode(String),
+    /// /intro: replay the first-run introduction.
+    Intro,
+    /// /update: check for a new version now.
+    Update,
     Quit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PhoneCmd {
+    /// /phone: is it connected?
+    Status,
+    /// /phone pair <ip:port> <code>
+    Pair { addr: String, code: String },
+    /// /phone connect [ip:port]
+    Connect(Option<String>),
+    Disconnect,
+    Help,
+    OpenApp(String),
+    OpenUrl(String),
+    /// A named key (see `phone::keycode`), pressed `times` times.
+    Key(String, u32),
+    Screenshot,
+}
+
+impl Local {
+    /// A short name for the route, used by the eval set ("find", "phone:key", ...).
+    pub fn kind(&self) -> String {
+        match self {
+            Local::Open(_) => "open",
+            Local::OpenUrl(_) => "open_url",
+            Local::Find { .. } => "find",
+            Local::Timer { .. } => "timer",
+            Local::Answer(_) => "answer",
+            Local::Undo => "undo",
+            Local::Sleep => "sleep",
+            Local::Wake => "wake",
+            Local::Help => "help",
+            Local::Look(_) => "look",
+            Local::Phone(p) => {
+                return format!(
+                    "phone:{}",
+                    match p {
+                        PhoneCmd::Status => "status",
+                        PhoneCmd::Pair { .. } => "pair",
+                        PhoneCmd::Connect(_) => "connect",
+                        PhoneCmd::Disconnect => "disconnect",
+                        PhoneCmd::Help => "help",
+                        PhoneCmd::OpenApp(_) => "open_app",
+                        PhoneCmd::OpenUrl(_) => "open_url",
+                        PhoneCmd::Key(..) => "key",
+                        PhoneCmd::Screenshot => "screenshot",
+                    }
+                )
+            }
+            _ => "setting",
+        }
+        .to_string()
+    }
 }
 
 fn strip_prefixes<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
@@ -72,6 +139,14 @@ pub fn parse(input: &str) -> Option<Local> {
                 "off" | "no" | "false" => Some(false),
                 _ => None,
             }),
+            "phone" | "adb" => Local::Phone(parse_phone_slash(arg)),
+            "feedback" | "bug" => Local::Feedback(arg.to_string()),
+            "audit" | "log" | "activity" => Local::Audit,
+            "stats" => Local::Stats,
+            "mode" => Local::Mode(arg.to_lowercase()),
+            "cloud" => Local::Mode("hosted".into()),
+            "intro" | "onboard" | "welcome" => Local::Intro,
+            "update" | "updates" => Local::Update,
             _ => Local::Help,
         });
     }
@@ -84,6 +159,9 @@ pub fn parse(input: &str) -> Option<Local> {
         _ => {}
     }
 
+    if let Some(p) = parse_phone(s) {
+        return Some(Local::Phone(p));
+    }
     if let Some(t) = parse_timer(&lower, s) {
         return Some(t);
     }
@@ -113,6 +191,80 @@ pub fn parse(input: &str) -> Option<Local> {
             return Some(Local::Find { query: rest.to_string(), then_open: true });
         }
         return Some(Local::Open(rest.to_string()));
+    }
+    None
+}
+
+fn parse_phone_slash(arg: &str) -> PhoneCmd {
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    match parts.first().map(|p| p.to_lowercase()).as_deref() {
+        None | Some("status") | Some("devices") => PhoneCmd::Status,
+        Some("pair") if parts.len() >= 3 => PhoneCmd::Pair { addr: parts[1].to_string(), code: parts[2..].concat() },
+        Some("connect") => PhoneCmd::Connect(parts.get(1).map(|s| s.to_string())),
+        Some("disconnect") | Some("forget") => PhoneCmd::Disconnect,
+        Some("open") if parts.len() >= 2 => PhoneCmd::OpenApp(parts[1..].join(" ")),
+        Some("screenshot") | Some("shot") => PhoneCmd::Screenshot,
+        _ => PhoneCmd::Help,
+    }
+}
+
+/// "open whatsapp on my phone", "phone: volume up", "lock my phone", "pause my phone".
+/// `None`: not about the phone, or too complex for the keyword parser.
+pub fn parse_phone(s: &str) -> Option<PhoneCmd> {
+    let lower = s.to_lowercase();
+    let mut rest: Option<String> = None;
+    for suffix in [" on my phone", " on the phone", " on phone", " on my mobile", " on mobile"] {
+        if let Some(r) = lower.strip_suffix(suffix) {
+            rest = Some(r.trim().to_string());
+        }
+    }
+    if rest.is_none() {
+        for prefix in ["phone: ", "phone, ", "phone "] {
+            if let Some(r) = lower.strip_prefix(prefix) {
+                rest = Some(r.trim().to_string());
+            }
+        }
+    }
+    if rest.is_none() {
+        // "lock my phone", "mute my phone", "screenshot my phone"
+        if let Some(r) = lower.strip_suffix(" my phone").or_else(|| lower.strip_suffix(" the phone")) {
+            if r.split_whitespace().count() <= 2 {
+                rest = Some(r.trim().to_string());
+            }
+        }
+    }
+    let rest = rest?;
+    if rest.is_empty() {
+        return Some(PhoneCmd::Status);
+    }
+    let key = |k: &str| Some(PhoneCmd::Key(k.to_string(), 1));
+    match rest.as_str() {
+        "volume up" | "louder" | "turn it up" | "turn up the volume" => return Some(PhoneCmd::Key("volume_up".into(), 3)),
+        "volume down" | "quieter" | "turn it down" | "turn down the volume" => return Some(PhoneCmd::Key("volume_down".into(), 3)),
+        "mute" | "silence" => return key("mute"),
+        "pause" | "play" | "resume" | "pause music" | "play music" | "pause the music" | "resume music" | "pause the song" | "play pause" => return key("play_pause"),
+        "next" | "skip" | "next song" | "skip song" | "next track" | "skip this song" => return key("next"),
+        "previous" | "previous song" | "last song" | "previous track" => return key("previous"),
+        "lock" | "lock screen" | "turn off the screen" | "screen off" => return key("lock"),
+        "wake" | "wake up" | "unlock" | "turn on the screen" | "screen on" => return key("wake"),
+        "go home" | "home" | "home screen" => return key("home"),
+        "go back" | "back" => return key("back"),
+        "show notifications" | "notifications" | "open notifications" => return key("notifications"),
+        "screenshot" | "take a screenshot" | "take screenshot" | "capture the screen" => return Some(PhoneCmd::Screenshot),
+        "status" | "connect" | "is it connected" => return Some(PhoneCmd::Status),
+        _ => {}
+    }
+    if let Some(app) = strip_prefixes(&rest, &["open ", "launch ", "start ", "run "]) {
+        if app.split_whitespace().count() > 4 || app.is_empty() {
+            return None;
+        }
+        if looks_like_url(app) {
+            return Some(PhoneCmd::OpenUrl(normalize_url(app)));
+        }
+        return Some(PhoneCmd::OpenApp(app.to_string()));
+    }
+    if let Some(site) = strip_prefixes(&rest, &["go to ", "visit ", "browse to "]) {
+        return Some(PhoneCmd::OpenUrl(normalize_url(site)));
     }
     None
 }
@@ -424,11 +576,30 @@ mod tests {
     }
 
     #[test]
+    fn phone_phrases() {
+        assert_eq!(parse("open whatsapp on my phone"), Some(Local::Phone(PhoneCmd::OpenApp("whatsapp".into()))));
+        assert_eq!(parse("phone: volume up"), Some(Local::Phone(PhoneCmd::Key("volume_up".into(), 3))));
+        assert_eq!(parse("lock my phone"), Some(Local::Phone(PhoneCmd::Key("lock".into(), 1))));
+        assert_eq!(parse("pause music on my phone"), Some(Local::Phone(PhoneCmd::Key("play_pause".into(), 1))));
+        assert_eq!(parse("open youtube.com on my phone"), Some(Local::Phone(PhoneCmd::OpenUrl("https://youtube.com".into()))));
+        assert_eq!(parse("take a screenshot on my phone"), Some(Local::Phone(PhoneCmd::Screenshot)));
+        assert_eq!(parse("/phone pair 192.168.1.7:37123 482 913"), Some(Local::Phone(PhoneCmd::Pair { addr: "192.168.1.7:37123".into(), code: "482913".into() })));
+        assert_eq!(parse("/phone connect 192.168.1.7:41234"), Some(Local::Phone(PhoneCmd::Connect(Some("192.168.1.7:41234".into())))));
+        assert_eq!(parse("/phone"), Some(Local::Phone(PhoneCmd::Status)));
+        // too fuzzy for keywords: the model handles it
+        assert_eq!(parse("reply to mom on whatsapp on my phone"), None);
+        assert_eq!(parse("open spotify"), Some(Local::Open("spotify".into())));
+    }
+
+    #[test]
     fn slash_commands() {
         assert_eq!(parse("/key nvapi-abc"), Some(Local::SetKey("nvapi-abc".into())));
         assert_eq!(parse("/skin Black"), Some(Local::Skin("black".into())));
         assert_eq!(parse("undo"), Some(Local::Undo));
         assert_eq!(parse("/look the play button"), Some(Local::Look("the play button".into())));
         assert_eq!(parse("/vision off"), Some(Local::Vision(Some(false))));
+        assert_eq!(parse("/feedback the cat is cute"), Some(Local::Feedback("the cat is cute".into())));
+        assert_eq!(parse("/audit"), Some(Local::Audit));
+        assert_eq!(parse("/mode hosted"), Some(Local::Mode("hosted".into())));
     }
 }

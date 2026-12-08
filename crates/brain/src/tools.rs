@@ -12,9 +12,15 @@ fn func(name: &str, description: &str, params: Value) -> Value {
     json!({ "type": "function", "function": { "name": name, "description": description, "parameters": params } })
 }
 
-/// The v1 tool list. delete_file is deliberately not offered, and there is no shell tool.
+/// Every tool, phone tools included (for tests and the eval set).
 pub fn definitions() -> Value {
-    json!([
+    definitions_for(true)
+}
+
+/// The v1 tool list. delete_file is deliberately not offered, and there is no shell tool.
+/// Phone tools are only sent when a phone has been paired, to keep prompts short.
+pub fn definitions_for(phone: bool) -> Value {
+    let mut v = json!([
         func("find_file", "Search the user's files and folders by name (fuzzy). The cat walks to the file, grabs it and brings it back, then reveals it in Explorer (or opens it).", json!({
             "type": "object",
             "properties": {
@@ -68,11 +74,77 @@ pub fn definitions() -> Value {
             "properties": {"path": {"type": "string"}, "new_name": {"type": "string"}},
             "required": ["path", "new_name"]
         })),
+        func("ask_user", "Ask the user ONE short clarifying question when the request is ambiguous (e.g. two files match). Returns their answer. Use at most once per request.", json!({
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "options": {"type": "array", "items": {"type": "string"}, "description": "Up to 4 short choices, if there are obvious ones"}
+            },
+            "required": ["question"]
+        })),
+    ]);
+    if phone {
+        let arr = v.as_array_mut().unwrap();
+        arr.extend(phone_definitions().as_array().unwrap().iter().cloned());
+    }
+    v
+}
+
+/// Tools for the user's Android phone (over ADB wireless debugging). Use these whenever the
+/// user says "on my phone" / "phone".
+pub fn phone_definitions() -> Value {
+    json!([
+        func("phone_status", "Check the user's Android phone: connected or not, model, battery level and charging.", json!({"type": "object", "properties": {}})),
+        func("phone_open_app", "Open an app on the user's phone, e.g. 'WhatsApp', 'Spotify', 'camera', 'settings'.", json!({
+            "type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]
+        })),
+        func("phone_open_url", "Open a web page (https URL) on the phone's browser.", json!({
+            "type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]
+        })),
+        func("phone_key", "Press a button on the phone: media control, volume, navigation, lock/wake, or pull down notifications.", json!({
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "enum": crate::phone::KEY_NAMES},
+                "times": {"type": "integer", "description": "How many presses (1-10), e.g. volume steps. Default 1."}
+            },
+            "required": ["key"]
+        })),
+        func("phone_scroll", "Scroll the phone screen.", json!({
+            "type": "object", "properties": {"direction": {"type": "string", "enum": ["up", "down", "left", "right"]}}, "required": ["direction"]
+        })),
+        func("phone_screenshot", "Take a screenshot of the phone and save it on this PC (Pictures/Phone), then show it.", json!({"type": "object", "properties": {}})),
+        func("phone_look", "Look at the phone's screen (a screenshot goes to the vision model) and answer a question about it, e.g. 'what's playing?', 'any new messages?'.", json!({
+            "type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]
+        })),
+        func("phone_tap", "Tap something visible on the phone screen, described in words (found with the vision model). Asks the user first.", json!({
+            "type": "object", "properties": {"target": {"type": "string", "description": "e.g. 'the Search bar', 'the blue Send button'"}}, "required": ["target"]
+        })),
+        func("phone_type", "Type text into whatever field is focused on the phone (plain ASCII). Asks the user first.", json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}, "submit": {"type": "boolean", "description": "Press Enter afterwards"}},
+            "required": ["text"]
+        })),
+        func("phone_dial", "Open the phone's dialer with a number filled in (the user presses call).", json!({
+            "type": "object", "properties": {"number": {"type": "string"}}, "required": ["number"]
+        })),
+        func("phone_sms_draft", "Open a text message draft on the phone (the user presses send).", json!({
+            "type": "object", "properties": {"number": {"type": "string"}, "text": {"type": "string"}}, "required": ["number", "text"]
+        })),
+        func("phone_send_file", "Copy a file from this PC to the phone's Download folder. Asks first.", json!({
+            "type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]
+        })),
+        func("phone_get_photos", "Copy the newest photos/videos from the phone's camera to this PC (Pictures/Phone). Asks first; undoable.", json!({
+            "type": "object", "properties": {"count": {"type": "integer", "description": "1-30, default 5"}}
+        })),
     ])
 }
 
 pub fn tool_names() -> Vec<String> {
-    definitions().as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect()
+    names_of(&definitions())
+}
+
+pub fn names_of(defs: &Value) -> Vec<String> {
+    defs.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect()
 }
 
 // ---------- wildcard expansion ----------
@@ -251,6 +323,11 @@ pub fn undo(batch: &UndoBatch) -> Result<usize, String> {
                     n += 1;
                 }
             }
+            UndoOp::Copied { path } => {
+                if std::path::Path::new(path).is_file() && std::fs::remove_file(path).is_ok() {
+                    n += 1;
+                }
+            }
         }
     }
     Ok(n)
@@ -374,7 +451,9 @@ mod tests {
     fn tool_list_has_no_delete_or_shell() {
         let names = tool_names();
         assert!(names.contains(&"find_file".to_string()));
-        assert!(!names.iter().any(|n| n.contains("delete") || n.contains("shell")));
+        assert!(!names.iter().any(|n| n.contains("delete") || n.contains("shell") || n.contains("install")));
+        assert!(names.contains(&"phone_open_app".to_string()));
+        assert!(!names_of(&definitions_for(false)).iter().any(|n| n.starts_with("phone_")));
         for n in names {
             assert_ne!(crate::safety::risk_of(&n), crate::safety::Risk::NotOffered, "{n}");
         }

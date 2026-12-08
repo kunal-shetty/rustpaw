@@ -76,8 +76,13 @@ pub enum UiEvent {
     Scene(Scene, oneshot::Sender<()>),
     /// Show a confirm dialog listing exactly what will change.
     Confirm { title: String, lines: Vec<String>, reply: oneshot::Sender<bool> },
+    /// The reply so far, while the model streams it.
+    Partial(String),
     /// Final short reply (bubble, or a panel if longer than two lines).
     Reply { text: String, mood: Mood },
+    /// One clarifying question: the bar opens with it; the user's answer (or `None` if they
+    /// close the bar) comes back on `reply`.
+    Ask { question: String, options: Vec<String>, reply: oneshot::Sender<Option<String>> },
     /// Start a timer: an hourglass sits beside the cat until it fires.
     Timer { seconds: u64, message: String },
     /// A local UI command (settings, skins, sleep...).
@@ -94,6 +99,10 @@ pub enum UiCommand {
     OpenSettings,
     Quit,
     Effect(EffectKind),
+    /// Replay the first-run introduction.
+    Intro,
+    /// Look for a new version now.
+    CheckUpdate,
 }
 
 /// UI → brain

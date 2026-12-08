@@ -12,7 +12,7 @@ use crate::local::{self, Local};
 use crate::os::{self, App};
 use crate::protocol::*;
 use crate::safety::{self, check_path, display, risk_of, Risk};
-use crate::store::Store;
+use crate::store::{AuditEntry, CommandRecord, Store};
 use crate::tools::{self, Plan};
 use crate::vision;
 use fx::EffectKind;
@@ -21,7 +21,7 @@ use nucleo_matcher::{Matcher, Utf32Str};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, OnceCell};
 
 /// How the brain reaches the UI thread.
@@ -32,32 +32,77 @@ pub trait UiSink: Send + Sync + 'static {
 const HISTORY_TURNS: usize = 6;
 
 pub struct Brain {
-    cfg: RwLock<Config>,
-    store: Arc<Store>,
+    pub(crate) cfg: RwLock<Config>,
+    pub(crate) store: Arc<Store>,
     index: Arc<FileIndex>,
-    ui: Arc<dyn UiSink>,
-    client: RwLock<Client>,
+    pub(crate) ui: Arc<dyn UiSink>,
+    pub(crate) client: RwLock<Client>,
     history: Mutex<Vec<Message>>,
     apps: OnceCell<Vec<App>>,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) phone: crate::phone_agent::PhoneLink,
+    /// State of the command being handled (one at a time).
+    pub(crate) turn: Mutex<Turn>,
+}
+
+/// Per-command bookkeeping.
+#[derive(Default)]
+pub(crate) struct Turn {
+    /// ask_user was used (at most one question per command)
+    pub asked: bool,
+    pub tools: Vec<String>,
+    pub last_mood: Option<Mood>,
 }
 
 /// The outcome of one tool call.
-struct ToolResult {
-    value: Value,
-    ok: bool,
+pub(crate) struct ToolResult {
+    pub value: Value,
+    pub ok: bool,
 }
 
 impl ToolResult {
-    fn ok(v: Value) -> Self {
+    pub fn ok(v: Value) -> Self {
         ToolResult { value: v, ok: true }
     }
-    fn err(msg: impl Into<String>) -> Self {
+    pub fn err(msg: impl Into<String>) -> Self {
         ToolResult { value: json!({ "ok": false, "error": msg.into() }), ok: false }
     }
 }
 
-fn system_prompt(home: &std::path::Path) -> String {
+/// The right client for the config: the user's own key, or the hosted free tier.
+pub fn make_client(cfg: &Config) -> Client {
+    let own = crate::secrets::api_key();
+    if cfg.use_hosted(own.is_some()) {
+        Client::new(&cfg.ai.hosted_url, crate::secrets::device_token())
+    } else {
+        Client::new(&cfg.ai.base_url, own)
+    }
+}
+
+fn command_id() -> String {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{n:x}-{:x}", std::process::id())
+}
+
+/// Jobs done together worth celebrating with fireworks.
+pub(crate) fn is_milestone(n: u64) -> bool {
+    matches!(n, 10 | 50 | 100 | 250 | 500) || (n > 0 && n % 1000 == 0)
+}
+
+fn now_ts() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn short(s: &str, n: usize) -> String {
+    let t: String = s.chars().take(n).collect();
+    if s.chars().count() > n {
+        format!("{t}...")
+    } else {
+        t
+    }
+}
+
+pub fn system_prompt(home: &std::path::Path) -> String {
     let now = chrono::Local::now().format("%A %Y-%m-%d %H:%M");
     let desktop = os::desktop_dirs().first().map(|d| display(d)).unwrap_or_default();
     let downloads = dirs::download_dir().map(|d| display(&d)).unwrap_or_default();
@@ -71,6 +116,8 @@ To move several files, use wildcards in move_files paths (e.g. '{desktop}\\Scree
 For summaries, call summarize_file then answer from its text in at most 6 short lines.\n\
 For anything visible on screen (a button, a window, an icon, some text, \"go to X\", \"what's on my screen\") \
 call look_at_screen: it finds the spot from a screenshot and you walk right up to it. Files on disk still use find_file.\n\
+If the user mentions their phone (\"on my phone\", \"my phone's\"), use the phone_* tools: they control their Android phone over wireless debugging. \
+If a request is ambiguous, call ask_user once with a short question instead of guessing.\n\
 Now: {now}. Home: {}. Desktop: {desktop}. Downloads: {downloads}.",
         display(home)
     )
@@ -156,6 +203,24 @@ fn fmt_duration(secs: u64) -> String {
     }
 }
 
+/// Match an answer ("2", "the second", "Resume_2024.pdf") to one of the options.
+pub fn pick_option(answer: &str, options: &[String]) -> Option<usize> {
+    let a = answer.trim().to_lowercase();
+    let ordinals = [("1", "first"), ("2", "second"), ("3", "third"), ("4", "fourth")];
+    for (i, (d, w)) in ordinals.iter().enumerate().take(options.len()) {
+        if a == *d || a.contains(w) {
+            return Some(i);
+        }
+    }
+    if let Some(i) = options.iter().position(|o| o.to_lowercase() == a) {
+        return Some(i);
+    }
+    options.iter().position(|o| {
+        let o = o.to_lowercase();
+        o.contains(&a) || a.contains(o.split(" (").next().unwrap_or(&o))
+    })
+}
+
 pub const HELP: &str = "Things I can do:\n\
 - find my resume / where is the tax pdf\n\
 - open spotify / open leetcode / go to github.com\n\
@@ -164,12 +229,15 @@ pub const HELP: &str = "Things I can do:\n\
 - move all screenshots on my desktop to a folder\n\
 - what's in this pdf (after finding it)\n\
 - point at the play button / go to the close button (I look at your screen)\n\
+- open whatsapp on my phone / phone: volume up / lock my phone\n\
 - undo\n\
+Phone: /phone pair <ip:port> <code>, /phone connect, /phone\n\
+Beta: /feedback <text>, /audit, /stats, /mode auto|byok|hosted, /intro, /update\n\
 Settings: /look <thing>, /vision on|off, /key <nvidia key>, /model <id>, /models, /skin orange|black|gray|white|calico|siamese, /hat none|party|santa|crown|bow, /size 2-5, /settings, /clear, /sleep, /quit";
 
 impl Brain {
     pub fn new(cfg: Config, store: Arc<Store>, index: Arc<FileIndex>, ui: Arc<dyn UiSink>) -> Arc<Self> {
-        let client = Client::new(&cfg.ai.base_url, crate::secrets::api_key());
+        let client = make_client(&cfg);
         Arc::new(Brain {
             cfg: RwLock::new(cfg),
             store,
@@ -179,6 +247,8 @@ impl Brain {
             history: Mutex::new(Vec::new()),
             apps: OnceCell::new(),
             home: safety::home(),
+            phone: Default::default(),
+            turn: Default::default(),
         })
     }
 
@@ -193,6 +263,8 @@ impl Brain {
             history: Mutex::new(Vec::new()),
             apps: OnceCell::new(),
             home,
+            phone: Default::default(),
+            turn: Default::default(),
         })
     }
 
@@ -211,6 +283,9 @@ impl Brain {
         tokio::spawn(async move {
             let _ = me.apps().await;
         });
+        // reconnect the phone, send pending opt-in reports
+        let me = self.clone();
+        tokio::spawn(async move { me.startup_tasks().await });
         while let Some(req) = rx.recv().await {
             match req {
                 Request::Command(text) => self.handle(&text).await,
@@ -218,15 +293,25 @@ impl Brain {
                 Request::ClearHistory => self.clear_history(),
                 Request::ReloadConfig => {
                     let c = Config::load();
-                    *self.client.write().unwrap() = Client::new(&c.ai.base_url, crate::secrets::api_key());
+                    *self.client.write().unwrap() = make_client(&c);
                     *self.cfg.write().unwrap() = c;
                 }
             }
         }
     }
 
-    fn reply(&self, text: impl Into<String>, mood: Mood) {
+    pub(crate) fn reply(&self, text: impl Into<String>, mood: Mood) {
+        self.turn.lock().unwrap().last_mood = Some(mood);
         self.ui.send(UiEvent::Reply { text: text.into(), mood });
+    }
+
+    /// Log a tool action for the audit log viewer.
+    pub(crate) fn audit(&self, tool: &str, summary: impl Into<String>, ok: bool) {
+        self.turn.lock().unwrap().tools.push(tool.to_string());
+        let e = AuditEntry { ts: now_ts(), tool: tool.to_string(), summary: summary.into(), ok };
+        if let Err(err) = self.store.push_audit(&e) {
+            crate::log(&format!("audit log failed: {err}"));
+        }
     }
 
     async fn apps(&self) -> &Vec<App> {
@@ -234,7 +319,7 @@ impl Brain {
     }
 
     /// Play a scene and wait until the cat has finished it.
-    async fn play(&self, steps: Vec<Step>) {
+    pub(crate) async fn play(&self, steps: Vec<Step>) {
         let (tx, rx) = oneshot::channel();
         self.ui.send(UiEvent::Scene(Scene::new(steps), tx));
         let _ = tokio::time::timeout(Duration::from_secs(25), rx).await;
@@ -242,6 +327,11 @@ impl Brain {
 
     async fn confirm(&self, plan: &Plan) -> bool {
         let (title, lines) = plan.describe();
+        self.confirm_lines(title, lines).await
+    }
+
+    /// Show a confirm dialog listing exactly what will change.
+    pub(crate) async fn confirm_lines(&self, title: String, lines: Vec<String>) -> bool {
         let (tx, rx) = oneshot::channel();
         self.ui.send(UiEvent::Confirm { title, lines, reply: tx });
         matches!(tokio::time::timeout(Duration::from_secs(120), rx).await, Ok(Ok(true)))
@@ -260,12 +350,34 @@ impl Brain {
         if !text.starts_with("/key") {
             let _ = self.store.push_history(text);
         }
-        if let Some(l) = local::parse(text) {
+        *self.turn.lock().unwrap() = Turn::default();
+        let started = Instant::now();
+        let mut route = "model";
+        let parsed = local::parse(text);
+        // settings and slash commands aren't "commands" for the success-rate metric
+        let counted = !text.starts_with('/') || matches!(parsed, Some(Local::Look(_)) | Some(Local::Phone(_)));
+        let mut done = false;
+        if let Some(l) = parsed {
             if self.run_local(l, text).await {
-                return;
+                route = "local";
+                done = true;
             }
         }
-        self.agent(text).await;
+        if !done {
+            self.agent(text).await;
+        }
+        if counted {
+            let t = std::mem::take(&mut *self.turn.lock().unwrap());
+            let rec = CommandRecord { ts: now_ts(), route: route.into(), ok: t.last_mood != Some(Mood::Shrug), ms: started.elapsed().as_millis() as u64, tools: t.tools };
+            crate::log(&format!("command route={} ok={} ms={} tools={:?}", rec.route, rec.ok, rec.ms, rec.tools));
+            if self.store.counter("first_success_ts") == 0 && rec.ok {
+                let _ = self.store.set_meta("first_success_ts", &now_ts().to_string());
+            }
+            let _ = self.store.push_command(&rec);
+            if rec.ok && is_milestone(self.store.bump("successes")) {
+                self.play(vec![Step::Effect(EffectKind::Fireworks)]).await;
+            }
+        }
     }
 
     /// Run a locally parsed command. Returns false if it should go to the model instead.
@@ -390,9 +502,163 @@ impl Brain {
                     self.reply(format!("Screen vision: {} (model {}). Use /vision on or /vision off.", c.ai.screen_vision, c.ai.model_vision), Mood::Neutral);
                 }
             },
+            Local::Phone(cmd) => return self.run_phone_local(cmd, original).await,
+            Local::Feedback(text) => self.feedback(&text).await,
+            Local::Audit => self.show_audit(),
+            Local::Stats => self.show_stats(),
+            Local::Mode(m) => self.set_mode(&m).await,
+            Local::Intro => self.ui.send(UiEvent::Ui(UiCommand::Intro)),
+            Local::Update => self.ui.send(UiEvent::Ui(UiCommand::CheckUpdate)),
         }
-        let _ = original;
         true
+    }
+
+    fn show_audit(&self) {
+        let entries = self.store.recent_audit(15);
+        if entries.is_empty() {
+            return self.reply("Nothing in the activity log yet.", Mood::Neutral);
+        }
+        let mut lines = vec!["Activity log (newest first):".to_string()];
+        for e in entries {
+            let when = chrono::DateTime::from_timestamp(e.ts, 0).map(|d| d.with_timezone(&chrono::Local).format("%d %b %H:%M").to_string()).unwrap_or_default();
+            lines.push(format!("{when} {} {}", if e.ok { "ok" } else { "x " }, short(&e.summary, 34)));
+        }
+        lines.push("Undo the last file change with: undo".into());
+        self.reply(lines.join("\n"), Mood::Neutral);
+    }
+
+    pub fn stats_text(&self) -> String {
+        let week = self.store.stats_since(now_ts() - 7 * 86_400);
+        let all = self.store.stats_since(0);
+        let sessions = self.store.counter("sessions");
+        let crashes = self.store.counter("crashes");
+        let crash_free = if sessions == 0 { 100.0 } else { 100.0 * (sessions.saturating_sub(crashes)) as f32 / sessions as f32 };
+        let ram = os::process_ram_mb().map(|m| format!("{m:.1} MB")).unwrap_or_else(|| "?".into());
+        format!(
+            "Last 7 days: {} commands, {:.0}% done without a shrug.\n\
+Median reply {} ms (model {} ms), {:.0}% handled offline.\n\
+All time: {} commands, {:.0}% success.\n\
+Crash-free sessions: {crash_free:.0}% of {sessions}. RAM now: {ram}.",
+            week.commands,
+            week.success_rate * 100.0,
+            week.median_ms,
+            week.median_model_ms,
+            week.local_share * 100.0,
+            all.commands,
+            all.success_rate * 100.0,
+        )
+    }
+
+    fn show_stats(&self) {
+        self.reply(self.stats_text(), Mood::Neutral);
+    }
+
+    async fn set_mode(&self, m: &str) {
+        let m = match m.trim() {
+            "own" | "key" | "mine" | "nvidia" => "byok",
+            "cloud" | "free" | "rustpaw" => "hosted",
+            other => other,
+        };
+        if !m.is_empty() {
+            if !["auto", "byok", "hosted"].contains(&m) {
+                return self.reply("Modes: auto (your key if set, else the free tier), own (your key only), cloud (the free tier).", Mood::Neutral);
+            }
+            if m == "hosted" && self.config().ai.hosted_url.trim().is_empty() {
+                return self.reply("This build has no Rustpaw cloud set up, so use your own key: /key nvapi-...", Mood::Shrug);
+            }
+            self.update_cfg(|c| c.ai.mode = m.to_string());
+            let c = make_client(&self.config());
+            *self.client.write().unwrap() = c;
+        }
+        let cfg = self.config();
+        let hosted = cfg.use_hosted(crate::secrets::api_key().is_some());
+        let mut msg = format!("Mode: {}. I think with {}.", cfg.ai.mode, if hosted { "the free Rustpaw cloud" } else { "your own NVIDIA key" });
+        if hosted {
+            if let Some(t) = crate::secrets::device_token() {
+                if let Ok((used, limit)) = crate::hosted::quota(&cfg.ai.hosted_url, &t).await {
+                    msg.push_str(&format!(" Today: {used} of {limit} free commands."));
+                }
+            }
+        }
+        self.reply(msg, Mood::Neutral);
+    }
+
+    async fn feedback(&self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return self.reply("Tell me what to pass on, like: /feedback the cat walked off my second screen", Mood::Neutral);
+        }
+        let cfg = self.config();
+        let week = self.store.stats_since(now_ts() - 7 * 86_400);
+        let body = json!({
+            "text": text,
+            "app_version": crate::hosted::APP_VERSION,
+            "os": std::env::consts::OS,
+            "stats": { "commands_7d": week.commands, "success_rate_7d": week.success_rate, "median_ms_7d": week.median_ms },
+        });
+        let base = cfg.ai.hosted_url.clone();
+        let sent = if base.trim().is_empty() {
+            Err("no cloud".to_string())
+        } else {
+            match crate::hosted::ensure_device_token(&base).await {
+                Ok(t) => crate::hosted::send_feedback(&base, &t, &body).await,
+                Err(e) => Err(e),
+            }
+        };
+        match sent {
+            Ok(()) => {
+                self.audit("feedback", format!("sent feedback: {}", short(text, 30)), true);
+                self.reply("Thanks! Your feedback is on its way to the Rustpaw team.", Mood::Happy);
+            }
+            Err(e) => {
+                let path = crate::config::data_dir().join("feedback.jsonl");
+                let line = format!("{}\n", json!({ "ts": now_ts(), "body": body }));
+                let saved = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+                crate::log(&format!("feedback not sent ({e}), saved locally: {}", saved.is_ok()));
+                self.reply(format!("I couldn't send it right now, so I saved it in {}. Thanks!", display(&path)), Mood::Neutral);
+            }
+        }
+    }
+
+    /// Once at startup: reconnect the phone and send opt-in reports.
+    async fn startup_tasks(&self) {
+        let cfg = self.config();
+        if cfg.phone.enabled && !cfg.phone.device.is_empty() {
+            let _ = self.phone_device(false).await;
+        }
+        let base = cfg.ai.hosted_url.clone();
+        if base.trim().is_empty() {
+            return;
+        }
+        let crash = crate::config::data_dir().join("crash").join("last_crash.txt");
+        if cfg.privacy.crash_reports && crash.exists() {
+            if let (Ok(report), Ok(t)) = (std::fs::read_to_string(&crash), crate::hosted::ensure_device_token(&base).await) {
+                let body = json!({ "app_version": crate::hosted::APP_VERSION, "report": short(&report, 8000) });
+                if crate::hosted::send_crash(&base, &t, &body).await.is_ok() {
+                    let _ = std::fs::rename(&crash, crash.with_extension("sent.txt"));
+                }
+            }
+        }
+        if cfg.privacy.telemetry {
+            let last = self.store.meta("heartbeat_ts").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+            if now_ts() - last > 20 * 3600 {
+                if let Ok(t) = crate::hosted::ensure_device_token(&base).await {
+                    let day = self.store.stats_since(now_ts() - 86_400);
+                    let body = json!({
+                        "app_version": crate::hosted::APP_VERSION,
+                        "sessions": self.store.counter("sessions"),
+                        "crashes": self.store.counter("crashes"),
+                        "commands_24h": day.commands,
+                        "success_rate_24h": day.success_rate,
+                        "median_ms_24h": day.median_ms,
+                        "ram_mb": os::process_ram_mb(),
+                    });
+                    if crate::hosted::send_heartbeat(&base, &t, &body).await.is_ok() {
+                        let _ = self.store.set_meta("heartbeat_ts", &now_ts().to_string());
+                    }
+                }
+            }
+        }
     }
 
     fn finish_local(&self, r: ToolResult, ok_text: &str) {
@@ -403,7 +669,7 @@ impl Brain {
         }
     }
 
-    fn update_cfg(&self, f: impl FnOnce(&mut Config)) {
+    pub(crate) fn update_cfg(&self, f: impl FnOnce(&mut Config)) {
         let mut c = self.cfg.write().unwrap();
         f(&mut c);
         let _ = c.save();
@@ -414,13 +680,13 @@ impl Brain {
             self.reply(format!("Couldn't save the key to the keychain: {e}"), Mood::Shrug);
             return;
         }
-        let base = self.config().ai.base_url;
-        let client = Client::new(&base, crate::secrets::api_key());
-        *self.client.write().unwrap() = client.clone();
+        let cfg = self.config();
+        *self.client.write().unwrap() = make_client(&cfg);
         if key.trim().is_empty() {
             self.reply("Key removed from the keychain.", Mood::Neutral);
             return;
         }
+        let client = Client::new(&cfg.ai.base_url, crate::secrets::api_key());
         match tokio::time::timeout(Duration::from_secs(10), client.list_models()).await {
             Ok(Ok(_)) => self.reply("Key saved in your keychain. My brain is on!", Mood::Happy),
             Ok(Err(LlmError::Auth)) => self.reply("Saved, but NVIDIA rejected that key. Check it at build.nvidia.com.", Mood::Shrug),
@@ -436,7 +702,9 @@ impl Brain {
         };
         let label = batch.label.clone();
         self.play(vec![Step::Effect(EffectKind::Poof)]).await;
-        match tokio::task::spawn_blocking(move || tools::undo(&batch)).await {
+        let r = tokio::task::spawn_blocking(move || tools::undo(&batch)).await;
+        self.audit("undo", format!("undid: {label}"), matches!(r, Ok(Ok(_))));
+        match r {
             Ok(Ok(n)) => self.reply(format!("Undone ({label}): put back {n} item{}.", if n == 1 { "" } else { "s" }), Mood::Happy),
             Ok(Err(e)) => self.reply(format!("Undo failed: {e}"), Mood::Shrug),
             Err(e) => self.reply(format!("Undo failed: {e}"), Mood::Shrug),
@@ -445,32 +713,62 @@ impl Brain {
 
     // ---------- the model loop ----------
 
-    async fn agent(&self, text: &str) {
-        let (client, cfg) = (self.client.read().unwrap().clone(), self.config());
-        if !client.has_key() {
-            self.reply("I need an NVIDIA API key for that. Get one at build.nvidia.com, then type /key nvapi-...", Mood::Neutral);
-            return;
+    /// The client for the next model call, registering with the hosted tier on first use.
+    async fn ready_client(&self) -> Result<Client, String> {
+        let cfg = self.config();
+        let client = self.client.read().unwrap().clone();
+        if client.has_key() {
+            return Ok(client);
         }
+        if cfg.use_hosted(crate::secrets::api_key().is_some()) {
+            crate::hosted::ensure_device_token(&cfg.ai.hosted_url).await?;
+            let c = make_client(&cfg);
+            *self.client.write().unwrap() = c.clone();
+            return Ok(c);
+        }
+        Err("I need an NVIDIA API key for that. Get one at build.nvidia.com, then type /key nvapi-...".into())
+    }
+
+    async fn agent(&self, text: &str) {
+        let cfg = self.config();
         self.ui.send(UiEvent::Thinking(true));
+        let client = match self.ready_client().await {
+            Ok(c) => c.for_command(&command_id()),
+            Err(e) => {
+                self.ui.send(UiEvent::Thinking(false));
+                self.reply(e, Mood::Neutral);
+                return;
+            }
+        };
         let mut messages = vec![Message::system(system_prompt(&self.home))];
         messages.extend(self.history.lock().unwrap().iter().cloned());
         messages.push(Message::user(text));
         let mut model = if looks_multi_step(text) { cfg.ai.model_smart.clone() } else { cfg.ai.model_fast.clone() };
-        let tools = tools::definitions();
+        let tools = tools::definitions_for(self.phone_offered());
         let timeout = Duration::from_secs(cfg.ai.timeout_secs.max(3));
         let mut any_ok = false;
         let mut any_failed = false;
+        let ui = self.ui.clone();
+        let mut on_text = move |t: &str| ui.send(UiEvent::Partial(t.to_string()));
 
         for _step in 0..cfg.ai.max_steps.max(1) {
-            let reply = match client.chat(&model, &messages, &tools, timeout).await {
+            let call = if cfg.ai.stream { client.chat_stream(&model, &messages, &tools, timeout, &mut on_text).await } else { client.chat(&model, &messages, &tools, timeout).await };
+            let reply = match call {
                 Ok(m) => m,
                 Err(e) => {
                     crate::log(&format!("model error: {e}"));
                     self.ui.send(UiEvent::Thinking(false));
                     let msg = match e {
                         LlmError::Timeout => "That took too long, my whiskers timed out. Try again?".to_string(),
+                        LlmError::Auth if cfg.use_hosted(crate::secrets::api_key().is_some()) => {
+                            // the device token was revoked or the server reset: register again next time
+                            let _ = crate::secrets::set_device_token("");
+                            *self.client.write().unwrap() = make_client(&cfg);
+                            "Rustpaw cloud didn't know me. Try again and I'll sign in fresh.".to_string()
+                        }
                         LlmError::Auth => "NVIDIA rejected my API key. Set a new one with /key.".to_string(),
                         LlmError::RateLimited => "I'm being rate limited. Give me a minute.".to_string(),
+                        LlmError::Quota(m) => format!("{m} Add your own free NVIDIA key with /key for unlimited commands."),
                         other => format!("I couldn't reach my brain ({other})."),
                     };
                     self.reply(msg, Mood::Shrug);
@@ -521,7 +819,11 @@ impl Brain {
         if risk_of(name) == Risk::NotOffered {
             return ToolResult::err(format!("{name} is not available"));
         }
+        if name.starts_with("phone_") {
+            return self.phone_tool(name, args).await;
+        }
         match name {
+            "ask_user" => self.ask_user(args).await,
             "find_file" => self.find_file(args).await,
             "open_file" | "reveal_file" => {
                 let Some(p) = arg_str(args, "path") else { return ToolResult::err("path is required") };
@@ -569,8 +871,39 @@ impl Brain {
         }
     }
 
+    /// One clarifying question per command.
+    async fn ask_user(&self, args: &Value) -> ToolResult {
+        let Some(q) = arg_str(args, "question") else { return ToolResult::err("question is required") };
+        let options: Vec<String> = args.get("options").and_then(|o| o.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(4).collect()).unwrap_or_default();
+        match self.ask(q, options).await {
+            Some(a) => ToolResult::ok(json!({ "answer": a })),
+            None => ToolResult { value: json!({ "answer": null, "error": "the user didn't answer; make a sensible choice or stop" }), ok: false },
+        }
+    }
+
+    /// Ask the user a question in the bar. `None` if they already got one this command, or
+    /// didn't answer.
+    pub(crate) async fn ask(&self, question: &str, options: Vec<String>) -> Option<String> {
+        {
+            let mut t = self.turn.lock().unwrap();
+            if t.asked {
+                return None;
+            }
+            t.asked = true;
+        }
+        self.ui.send(UiEvent::Thinking(false));
+        let (tx, rx) = oneshot::channel();
+        self.ui.send(UiEvent::Ask { question: question.to_string(), options, reply: tx });
+        let answer = match tokio::time::timeout(Duration::from_secs(120), rx).await {
+            Ok(Ok(Some(a))) if !a.trim().is_empty() => Some(a.trim().to_string()),
+            _ => None,
+        };
+        self.ui.send(UiEvent::Thinking(answer.is_some()));
+        answer
+    }
+
     /// Screen vision is opt-in: ask once, remember the answer.
-    async fn vision_allowed(&self) -> bool {
+    pub(crate) async fn vision_allowed(&self) -> bool {
         let c = self.config();
         match c.ai.screen_vision.as_str() {
             "on" => true,
@@ -580,7 +913,8 @@ impl Brain {
                 self.ui.send(UiEvent::Confirm {
                     title: "Can I look at your screen?".into(),
                     lines: vec![
-                        "I'd send a screenshot to NVIDIA's".into(),
+                        "I'd send a screenshot (of this screen".into(),
+                        "or your phone's) to NVIDIA's".into(),
                         format!("vision model ({})", c.ai.model_vision.rsplit('/').next().unwrap_or("")),
                         "to find things on it. Nothing is".into(),
                         "saved. Turn off any time: /vision off".into(),
@@ -678,6 +1012,7 @@ impl Brain {
     }
 
     async fn set_timer(&self, seconds: u64, message: &str) {
+        self.audit("set_timer", format!("timer {} \"{}\"", fmt_duration(seconds), short(message, 24)), true);
         self.ui.send(UiEvent::Timer { seconds, message: message.to_string() });
     }
 
@@ -694,7 +1029,17 @@ impl Brain {
             let note = if self.index.is_scanning() { " (I'm still indexing your files, try again in a minute)" } else { "" };
             return ToolResult { value: json!({ "found": false, "searched": query, "error": format!("I couldn't find \"{query}\"{note}.") }), ok: false };
         }
-        let best = hits[0].clone();
+        let mut best = hits[0].clone();
+        // two near-equal matches with different names: ask which one (once per command)
+        let close: Vec<&crate::index::Hit> = hits.iter().filter(|h| h.score * 100 >= hits[0].score * 97).take(4).collect();
+        if close.len() >= 2 && close.iter().any(|h| h.name != hits[0].name) {
+            let options: Vec<String> = close.iter().map(|h| format!("{} ({})", h.name, PathBuf::from(&h.path).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).collect();
+            if let Some(answer) = self.ask(&format!("I found {} like that. Which one?", close.len()), options.clone()).await {
+                if let Some(i) = pick_option(&answer, &options) {
+                    best = close[i].clone();
+                }
+            }
+        }
         let path = PathBuf::from(&best.path);
         let p2 = path.clone();
         let target = tokio::task::spawn_blocking(move || os::locate(&p2)).await.unwrap_or_else(|_| os::taskbar_target());
@@ -711,10 +1056,11 @@ impl Brain {
         let mut v = json!({
             "found": true,
             "best": { "path": best.path, "name": best.name, "folder_name": folder_name, "modified": best.modified, "is_folder": best.folder },
-            "others": hits[1..].iter().map(|h| json!({"path": h.path, "modified": h.modified})).collect::<Vec<_>>(),
+            "others": hits.iter().filter(|h| h.path != best.path).map(|h| json!({"path": h.path, "modified": h.modified})).collect::<Vec<_>>(),
             "action": then,
             "target": target,
         });
+        self.audit("find_file", format!("{} {}", if then == "open" { "opened" } else { "found" }, best.name), action.is_ok());
         if let Err(e) = action {
             v["action_error"] = json!(e);
         }
@@ -734,6 +1080,7 @@ impl Brain {
         self.play(vec![Step::WalkTo(target), Step::PawTap, Step::Effect(EffectKind::SparkleBurst)]).await;
         let disp = display(&path);
         let r = if reveal { tokio::task::spawn_blocking(move || os::reveal(&path)).await.unwrap_or(Err("failed".into())) } else { os::shell_open(&disp) };
+        self.audit(if reveal { "reveal_file" } else { "open_file" }, format!("{} {}", if reveal { "showed" } else { "opened" }, short(&disp, 40)), r.is_ok());
         match r {
             Ok(()) => ToolResult::ok(json!({ "ok": true, "path": disp, "target": target })),
             Err(e) => ToolResult::err(e),
@@ -743,7 +1090,9 @@ impl Brain {
     async fn launch(&self, app: &App) -> ToolResult {
         let target = os::taskbar_target();
         self.play(vec![Step::WalkTo(target), Step::PawTap, Step::Effect(EffectKind::SparkleBurst)]).await;
-        match os::shell_open(&app.launch) {
+        let r = os::shell_open(&app.launch);
+        self.audit("open_app", format!("opened {}", app.name), r.is_ok());
+        match r {
             Ok(()) => ToolResult::ok(json!({ "ok": true, "opened": app.name, "target": target })),
             Err(e) => ToolResult::err(e),
         }
@@ -755,7 +1104,9 @@ impl Brain {
             return ToolResult::err("only http and https links can be opened");
         }
         self.play(vec![Step::PawTap, Step::Effect(EffectKind::PortalSwirl), Step::Wait(500)]).await;
-        match os::shell_open(url) {
+        let r = os::shell_open(url);
+        self.audit("open_url", format!("opened {}", short(url, 40)), r.is_ok());
+        match r {
             Ok(()) => ToolResult::ok(json!({ "ok": true, "opened": url })),
             Err(e) => ToolResult::err(e),
         }
@@ -770,6 +1121,7 @@ impl Brain {
             return ToolResult::err(format!("{} isn't a file I can read", display(&path)));
         }
         self.play(vec![Step::Read]).await;
+        self.audit("summarize_file", format!("read {} (text sent to the model)", short(&display(&path), 40)), true);
         let p2 = path.clone();
         match tokio::task::spawn_blocking(move || crate::docs::extract(&p2)).await {
             Ok(Ok(e)) => ToolResult::ok(json!({ "file": display(&path), "pages_read": e.pages, "truncated": e.truncated, "text": e.text })),
@@ -804,6 +1156,7 @@ impl Brain {
             Err(e) => return ToolResult::err(e),
         };
         if self.config().needs_confirm(name) && !self.confirm(&plan).await {
+            self.audit(name, format!("declined: {}", plan.describe().0), false);
             self.play(vec![Step::Effect(EffectKind::SmokePuff)]).await;
             return ToolResult { value: json!({ "ok": false, "declined": true, "error": "the user said no" }), ok: false };
         }
@@ -820,6 +1173,10 @@ impl Brain {
                 for _ in 0..files.len().min(3) {
                     steps.extend([Step::WalkTo(src), Step::Pounce, Step::WalkTo(dst), Step::Effect(EffectKind::PickupPop)]);
                 }
+                if files.len() >= 3 {
+                    // a real tidy-up: bubbles and a rainbow
+                    steps.extend([Step::Effect(EffectKind::Bubbles), Step::Effect(EffectKind::Rainbow)]);
+                }
                 steps
             }
             _ => vec![Step::PawTap, Step::Effect(EffectKind::SparkleBurst)],
@@ -832,9 +1189,13 @@ impl Brain {
                 if let Err(e) = self.store.push_undo(&batch) {
                     crate::log(&format!("undo log failed: {e}"));
                 }
+                self.audit(name, label.clone(), true);
                 ToolResult::ok(json!({ "ok": true, "done": label, "undo": "say 'undo' to reverse" }))
             }
-            Ok(Err(e)) => ToolResult::err(e),
+            Ok(Err(e)) => {
+                self.audit(name, format!("failed: {}", short(&e, 40)), false);
+                ToolResult::err(e)
+            }
             Err(e) => ToolResult::err(e.to_string()),
         }
     }
@@ -844,6 +1205,12 @@ impl Brain {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn milestones_are_rare() {
+        let hits: Vec<u64> = (1..=3000).filter(|n| is_milestone(*n)).collect();
+        assert_eq!(hits, vec![10, 50, 100, 250, 500, 1000, 2000, 3000]);
+    }
 
     /// A UI that finishes every scene at once and answers confirms with `yes`.
     struct FakeUi {
@@ -862,6 +1229,12 @@ mod tests {
                     format!("confirm {title}")
                 }
                 UiEvent::Reply { text, mood } => format!("reply {mood:?} {text}"),
+                UiEvent::Partial(t) => format!("partial {t}"),
+                UiEvent::Ask { question, options, reply } => {
+                    // pick the second option, or answer "2"
+                    let _ = reply.send(Some(options.get(1).cloned().unwrap_or_else(|| "2".into())));
+                    format!("ask {question}")
+                }
                 UiEvent::Timer { seconds, .. } => format!("timer {seconds}"),
                 UiEvent::Thinking(b) => format!("thinking {b}"),
                 UiEvent::Ui(c) => format!("ui {c:?}"),
@@ -872,10 +1245,15 @@ mod tests {
 
     /// Serve canned chat-completions replies, one per request.
     async fn mock_server(replies: Vec<Value>) -> String {
+        mock_server_raw(replies.into_iter().map(|b| (200, "application/json", b.to_string())).collect()).await
+    }
+
+    /// Serve (status, content-type, body) replies, one per request.
+    async fn mock_server_raw(replies: Vec<(u16, &'static str, String)>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            for body in replies {
+            for (status, ctype, b) in replies {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 65536];
                 let mut got = 0;
@@ -894,8 +1272,7 @@ mod tests {
                         break;
                     }
                 }
-                let b = body.to_string();
-                let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", b.len(), b);
+                let resp = format!("HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", b.len(), b);
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
         });
@@ -977,6 +1354,83 @@ mod tests {
         let ev = ui.events.lock().unwrap().clone();
         assert!(ev.contains(&"reply Neutral 432".to_string()), "{ev:?}");
         assert!(ev.contains(&"timer 1500".to_string()));
+    }
+
+    #[tokio::test]
+    async fn streams_the_reply_into_the_bubble() {
+        let dir = tempfile::tempdir().unwrap();
+        let sse = [r#"data: {"choices":[{"delta":{"content":"18% of 2400 "}}]}"#, r#"data: {"choices":[{"delta":{"content":"is 432."}}]}"#, "data: [DONE]", ""].join("\n\n");
+        let base = mock_server_raw(vec![(200, "text/event-stream", sse)]).await;
+        let (brain, ui, _) = setup(dir.path(), &base, true);
+        brain.handle("tell me eighteen percent of twenty four hundred").await;
+        let ev = ui.events.lock().unwrap().clone();
+        // the mock sends the whole stream in one packet, so one partial carries all of it
+        assert!(ev.contains(&"partial 18% of 2400 is 432.".to_string()), "{ev:?}");
+        assert_eq!(ev.last().unwrap(), "reply Neutral 18% of 2400 is 432.");
+        let rec = &brain.store().recent_commands(1)[0];
+        assert_eq!(rec.route, "model");
+        assert!(rec.ok);
+    }
+
+    #[tokio::test]
+    async fn hosted_quota_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = json!({"error": {"code": "quota_exceeded", "message": "You've used today's 30 free commands."}}).to_string();
+        let base = mock_server_raw(vec![(429, "application/json", body)]).await;
+        let (brain, ui, _) = setup(dir.path(), &base, true);
+        brain.handle("tell me a cat fact").await;
+        let ev = ui.events.lock().unwrap().clone();
+        let last = ev.last().unwrap();
+        assert!(last.starts_with("reply Shrug You've used today's 30 free commands."), "{last}");
+        assert!(!brain.store().recent_commands(1)[0].ok);
+    }
+
+    #[tokio::test]
+    async fn asks_which_file_when_two_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let docs = home.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        for n in ["Resume 2024.pdf", "Resume 2023.pdf"] {
+            std::fs::write(docs.join(n), "x").unwrap();
+        }
+        let base = mock_server(vec![tool_call("find_file", json!({"query": "resume", "then": "none"})), text("Got it.")]).await;
+        let (brain, ui, _) = setup(dir.path(), &base, true);
+        let now = crate::index::now_secs();
+        let a = docs.join("Resume 2024.pdf").to_string_lossy().to_string();
+        let b = docs.join("Resume 2023.pdf").to_string_lossy().to_string();
+        brain.store().index_put_many(&[(a, now, 1), (b, now, 1)]).unwrap();
+        brain.handle("grab the resume pdf for me please").await;
+        let ev = ui.events.lock().unwrap().clone();
+        let asked = ev.iter().find(|e| e.starts_with("ask ")).expect("asked which file");
+        assert!(asked.starts_with("ask I found 2"), "{asked}");
+        // FakeUi picks the second option; the audit log names the file the cat fetched
+        let audit = brain.store().recent_audit(5);
+        let fetched: Vec<_> = audit.iter().filter(|a| a.tool == "find_file").collect();
+        assert_eq!(fetched.len(), 1);
+        assert!(fetched[0].summary.starts_with("found Resume 202"), "{}", fetched[0].summary);
+    }
+
+    #[test]
+    fn options_match_answers() {
+        let opts = vec!["Resume 2024.pdf (Documents)".to_string(), "Resume 2023.pdf (Desktop)".to_string()];
+        assert_eq!(pick_option("2", &opts), Some(1));
+        assert_eq!(pick_option("the first one", &opts), Some(0));
+        assert_eq!(pick_option("Resume 2023.pdf", &opts), Some(1));
+        assert_eq!(pick_option("banana", &opts), None);
+    }
+
+    #[tokio::test]
+    async fn local_commands_are_audited_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (brain, _ui, _) = setup(dir.path(), "http://127.0.0.1:9/v1", true);
+        brain.handle("remind me in 10 min to stretch").await;
+        brain.handle("/skin black").await;
+        let recs = brain.store().recent_commands(10);
+        assert_eq!(recs.len(), 1, "slash commands aren't counted");
+        assert_eq!(recs[0].route, "local");
+        assert_eq!(recs[0].tools, vec!["set_timer".to_string()]);
+        assert!(brain.store().recent_audit(1)[0].summary.starts_with("timer 10 min"));
     }
 
     #[test]

@@ -1,0 +1,54 @@
+---
+source: crates/brain/tests/eval_set.rs
+expression: "table.join(\"\\n\")"
+---
+find my resume                                                 local:find
+where is the tax pdf                                           local:find
+locate budget spreadsheet                                      local:find
+open my downloads folder                                       local:find
+open notes.txt                                                 local:find
+open spotify                                                   local:open
+open leetcode                                                  local:open
+open chrome                                                    local:open
+open vs code                                                   local:open
+launch the calculator app                                      local:open
+go to github.com                                               local:open_url
+open youtube.com                                               local:open_url
+visit stackoverflow.com                                        local:open_url
+remind me in 25 min                                            local:timer
+remind me to drink water in 1 hour                             local:timer
+set a timer for half an hour                                   local:timer
+timer 90s                                                      local:timer
+what's 18% of 2400                                             local:answer
+12 * 7                                                         local:answer
+undo                                                           local:undo
+go to sleep                                                    local:sleep
+help                                                           local:help
+open whatsapp on my phone                                      local:phone:open_app
+phone: volume up                                               local:phone:key
+lock my phone                                                  local:phone:key
+pause music on my phone                                        local:phone:key
+take a screenshot on my phone                                  local:phone:screenshot
+move all screenshots on my desktop to a folder                 model
+summarize the lecture notes pdf in my downloads                model
+could you nudge me in twenty-five minutes about stretching     model
+create a folder called Projects on my desktop                  model
+rename notes.txt on my desktop to ideas.txt                    model
+find the photos I took last week                               model
+find the file I edited yesterday about taxes                   model
+show me the github page for the rust language                  model
+where's the close button on this window                        model
+what's on my screen right now                                  model
+point at the play button                                       model
+tell me a joke                                                 model
+what is the capital of france                                  model
+how many days until christmas                                  model
+organise my downloads by type                                  model
+send my resume to my phone                                     model
+reply hi to the latest whatsapp message on my phone            model
+how much battery does my phone have                            model
+turn the volume on my phone up a lot                           model
+open instagram on my mobile phone                              model
+copy my latest 3 photos from my phone                          model
+what song is playing on my phone                               model
+call 9876543210 on my phone                                    model

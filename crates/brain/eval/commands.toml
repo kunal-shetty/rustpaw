@@ -1,0 +1,209 @@
+# Rustpaw's agent test set: 50 real commands and what should handle them.
+#
+#   expect = "local:<route>"   the offline keyword parser must handle it (no model call)
+#   expect = "tool:a|b"        it must reach the model, whose first tool call is one of a, b
+#   expect = "answer"          it must reach the model, which answers without a tool
+#
+# `cargo test -p brain --test eval_set` checks the routing offline (with an insta snapshot).
+# `cargo run -p brain --example eval` sends the model cases to Nemotron and reports the pass
+# rate and median latency (the phase gate is 85% and under 3 s).
+
+[[case]]
+text = "find my resume"
+expect = "local:find"
+
+[[case]]
+text = "where is the tax pdf"
+expect = "local:find"
+
+[[case]]
+text = "locate budget spreadsheet"
+expect = "local:find"
+
+[[case]]
+text = "open my downloads folder"
+expect = "local:find"
+
+[[case]]
+text = "open notes.txt"
+expect = "local:find"
+
+[[case]]
+text = "open spotify"
+expect = "local:open"
+
+[[case]]
+text = "open leetcode"
+expect = "local:open"
+
+[[case]]
+text = "open chrome"
+expect = "local:open"
+
+[[case]]
+text = "open vs code"
+expect = "local:open"
+
+[[case]]
+text = "launch the calculator app"
+expect = "local:open"
+
+[[case]]
+text = "go to github.com"
+expect = "local:open_url"
+
+[[case]]
+text = "open youtube.com"
+expect = "local:open_url"
+
+[[case]]
+text = "visit stackoverflow.com"
+expect = "local:open_url"
+
+[[case]]
+text = "remind me in 25 min"
+expect = "local:timer"
+
+[[case]]
+text = "remind me to drink water in 1 hour"
+expect = "local:timer"
+
+[[case]]
+text = "set a timer for half an hour"
+expect = "local:timer"
+
+[[case]]
+text = "timer 90s"
+expect = "local:timer"
+
+[[case]]
+text = "what's 18% of 2400"
+expect = "local:answer"
+
+[[case]]
+text = "12 * 7"
+expect = "local:answer"
+
+[[case]]
+text = "undo"
+expect = "local:undo"
+
+[[case]]
+text = "go to sleep"
+expect = "local:sleep"
+
+[[case]]
+text = "help"
+expect = "local:help"
+
+[[case]]
+text = "open whatsapp on my phone"
+expect = "local:phone:open_app"
+
+[[case]]
+text = "phone: volume up"
+expect = "local:phone:key"
+
+[[case]]
+text = "lock my phone"
+expect = "local:phone:key"
+
+[[case]]
+text = "pause music on my phone"
+expect = "local:phone:key"
+
+[[case]]
+text = "take a screenshot on my phone"
+expect = "local:phone:screenshot"
+
+[[case]]
+text = "move all screenshots on my desktop to a folder"
+expect = "tool:move_files|find_file"
+
+[[case]]
+text = "summarize the lecture notes pdf in my downloads"
+expect = "tool:find_file|summarize_file"
+
+[[case]]
+text = "could you nudge me in twenty-five minutes about stretching"
+expect = "tool:set_timer"
+
+[[case]]
+text = "create a folder called Projects on my desktop"
+expect = "tool:create_folder"
+
+[[case]]
+text = "rename notes.txt on my desktop to ideas.txt"
+expect = "tool:rename_file|find_file"
+
+[[case]]
+text = "find the photos I took last week"
+expect = "tool:find_file"
+
+[[case]]
+text = "find the file I edited yesterday about taxes"
+expect = "tool:find_file"
+
+[[case]]
+text = "show me the github page for the rust language"
+expect = "tool:open_url"
+
+[[case]]
+text = "where's the close button on this window"
+expect = "tool:look_at_screen"
+
+[[case]]
+text = "what's on my screen right now"
+expect = "tool:look_at_screen"
+
+[[case]]
+text = "point at the play button"
+expect = "tool:look_at_screen"
+
+[[case]]
+text = "tell me a joke"
+expect = "answer"
+
+[[case]]
+text = "what is the capital of france"
+expect = "answer"
+
+[[case]]
+text = "how many days until christmas"
+expect = "answer"
+
+[[case]]
+text = "organise my downloads by type"
+expect = "tool:find_file|move_files|create_folder|ask_user"
+
+[[case]]
+text = "send my resume to my phone"
+expect = "tool:find_file|phone_send_file"
+
+[[case]]
+text = "reply hi to the latest whatsapp message on my phone"
+expect = "tool:phone_open_app|phone_look|phone_tap"
+
+[[case]]
+text = "how much battery does my phone have"
+expect = "tool:phone_status"
+
+[[case]]
+text = "turn the volume on my phone up a lot"
+expect = "tool:phone_key"
+
+[[case]]
+text = "open instagram on my mobile phone"
+expect = "tool:phone_open_app"
+
+[[case]]
+text = "copy my latest 3 photos from my phone"
+expect = "tool:phone_get_photos"
+
+[[case]]
+text = "what song is playing on my phone"
+expect = "tool:phone_look"
+
+[[case]]
+text = "call 9876543210 on my phone"
+expect = "tool:phone_dial"

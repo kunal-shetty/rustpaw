@@ -4,10 +4,13 @@
 pub mod agent;
 pub mod config;
 pub mod docs;
+pub mod hosted;
 pub mod index;
 pub mod llm;
 pub mod local;
 pub mod os;
+pub mod phone;
+pub mod phone_agent;
 pub mod protocol;
 pub mod safety;
 pub mod secrets;
@@ -15,22 +18,23 @@ pub mod store;
 pub mod tools;
 pub mod vision;
 
-pub use agent::{Brain, UiSink};
+pub use agent::{make_client, Brain, UiSink};
 pub use config::Config;
 pub use protocol::*;
 
-use std::io::Write;
 
-/// Append a line to %APPDATA%\Rustpaw\rustpaw.log (kept under 1 MB). Logs stay on the device.
+/// Log a line. The app installs a `tracing` subscriber that writes daily-rotated files to
+/// %APPDATA%\Rustpaw\logs (a week is kept); logs stay on the device.
 pub fn log(msg: &str) {
-    let path = config::data_dir().join("rustpaw.log");
-    if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        let _ = std::fs::rename(&path, path.with_extension("log.old"));
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{} {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
-    }
-    if cfg!(debug_assertions) {
+    tracing::info!("{msg}");
+    if cfg!(debug_assertions) && !tracing::dispatcher::has_been_set() {
         eprintln!("{msg}");
     }
+}
+
+/// Where the rotating log files live.
+pub fn logs_dir() -> std::path::PathBuf {
+    let d = config::data_dir().join("logs");
+    let _ = std::fs::create_dir_all(&d);
+    d
 }

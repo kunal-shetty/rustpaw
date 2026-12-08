@@ -24,3 +24,20 @@ pub fn set_api_key(key: &str) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+const DEVICE_USER: &str = "hosted_device_token";
+
+/// The anonymous device token for the hosted free tier (no account, no email).
+pub fn device_token() -> Option<String> {
+    keyring::Entry::new(SERVICE, DEVICE_USER).ok()?.get_password().ok().filter(|k| !k.is_empty())
+}
+
+pub fn set_device_token(token: &str) -> anyhow::Result<()> {
+    let e = keyring::Entry::new(SERVICE, DEVICE_USER)?;
+    if token.is_empty() {
+        let _ = e.delete_credential();
+    } else {
+        e.set_password(token)?;
+    }
+    Ok(())
+}

@@ -235,6 +235,23 @@ mod imp {
 
 pub use imp::{desktop_icon_pos, list_apps, primary_work_area, reveal, shell_open, taskbar_rect};
 
+/// This process's working set (resident RAM) in MB.
+#[cfg(windows)]
+pub fn process_ram_mb() -> Option<f64> {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb).ok()?;
+        Some(c.WorkingSetSize as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_ram_mb() -> Option<f64> {
+    None
+}
+
 /// Where the cat should walk for an app launch: the middle of the taskbar.
 pub fn taskbar_target() -> Target {
     match taskbar_rect() {

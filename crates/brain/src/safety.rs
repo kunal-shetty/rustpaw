@@ -15,8 +15,13 @@ pub enum Risk {
 /// The risk tier of a tool. Unknown tools are not offered.
 pub fn risk_of(tool: &str) -> Risk {
     match tool {
-        "find_file" | "open_file" | "reveal_file" | "open_app" | "open_url" | "summarize_file" | "set_timer" | "remind" | "look_at_screen" => Risk::Safe,
+        "find_file" | "open_file" | "reveal_file" | "open_app" | "open_url" | "summarize_file" | "set_timer" | "remind" | "look_at_screen" | "ask_user" => Risk::Safe,
         "create_folder" | "move_files" | "rename_file" => Risk::Confirm,
+        // the phone: launching, media keys and reading the screen are safe; anything that
+        // taps, types or copies files asks first
+        "phone_status" | "phone_open_app" | "phone_open_url" | "phone_key" | "phone_scroll" | "phone_screenshot" | "phone_look" | "phone_dial" | "phone_sms_draft" => Risk::Safe,
+        "phone_tap" | "phone_type" | "phone_send_file" | "phone_get_photos" => Risk::Confirm,
+        // never: raw shell, deleting, installing, calling or sending on the user's behalf
         _ => Risk::NotOffered,
     }
 }
@@ -130,6 +135,9 @@ mod tests {
         assert_eq!(risk_of("move_files"), Risk::Confirm);
         assert_eq!(risk_of("delete_file"), Risk::NotOffered);
         assert_eq!(risk_of("run_shell"), Risk::NotOffered);
+        assert_eq!(risk_of("phone_shell"), Risk::NotOffered);
+        assert_eq!(risk_of("phone_open_app"), Risk::Safe);
+        assert_eq!(risk_of("phone_type"), Risk::Confirm);
     }
 
     #[test]
