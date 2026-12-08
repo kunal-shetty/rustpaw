@@ -8,6 +8,7 @@
 //! (MIT License). The effects here are written for Rustpaw; the Patch Pixel font is not used.
 
 pub mod effects;
+pub mod extra;
 pub mod frame;
 pub mod particles;
 
@@ -115,6 +116,8 @@ mod tests {
             EffectKind::Rain,
             EffectKind::Zzz,
             EffectKind::Question,
+            EffectKind::Fireflies,
+            EffectKind::Leaves,
         ];
         for kind in EffectKind::ALL {
             let mut fx = Fx::new();

@@ -2,6 +2,7 @@
 //! update/draw model of the pixelfx effects library (MIT). Effects are drawn live so they can
 //! follow the cat or the cursor.
 
+use crate::extra;
 use crate::frame::{rgb, with_alpha, Frame};
 use crate::particles::{Particle, Particles, Rng, Shape, HEART_BIG, STAR};
 use std::f32::consts::TAU;
@@ -62,10 +63,26 @@ pub enum EffectKind {
     CoinSpin,
     /// impact: landing shockwave
     Shockwave,
+    /// celebration: rockets burst into coloured stars
+    Fireworks,
+    /// celebration: a rainbow arc sweeps open
+    Rainbow,
+    /// impact: a lightning bolt strikes
+    Zap,
+    /// ambient: blinking fireflies (looping)
+    Fireflies,
+    /// cleanup: soap bubbles rise and pop
+    Bubbles,
+    /// music: notes bob upwards
+    MusicNotes,
+    /// weather: autumn leaves (looping)
+    Leaves,
+    /// phone: Wi-Fi arcs pulse (connected)
+    Signal,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 20] = [
+    pub const ALL: [EffectKind; 28] = [
         EffectKind::SparkleBurst,
         EffectKind::OrbitStars,
         EffectKind::ThinkingDots,
@@ -86,6 +103,14 @@ impl EffectKind {
         EffectKind::ColorBurst,
         EffectKind::CoinSpin,
         EffectKind::Shockwave,
+        EffectKind::Fireworks,
+        EffectKind::Rainbow,
+        EffectKind::Zap,
+        EffectKind::Fireflies,
+        EffectKind::Bubbles,
+        EffectKind::MusicNotes,
+        EffectKind::Leaves,
+        EffectKind::Signal,
     ];
 
     pub fn name(self) -> &'static str {
@@ -110,6 +135,14 @@ impl EffectKind {
             EffectKind::ColorBurst => "color_burst",
             EffectKind::CoinSpin => "coin_spin",
             EffectKind::Shockwave => "shockwave",
+            EffectKind::Fireworks => "fireworks",
+            EffectKind::Rainbow => "rainbow",
+            EffectKind::Zap => "zap",
+            EffectKind::Fireflies => "fireflies",
+            EffectKind::Bubbles => "bubbles",
+            EffectKind::MusicNotes => "music_notes",
+            EffectKind::Leaves => "leaves",
+            EffectKind::Signal => "signal",
         }
     }
 
@@ -141,6 +174,14 @@ impl EffectKind {
             EffectKind::Sparklers => Box::new(Fountain { x, y, t: 0.0, dur: 1.6, p: Particles::new(70.0, 0.5), rng, acc: 0.0 }),
             EffectKind::ColorBurst => Box::new(holi(&mut rng, x, y)),
             EffectKind::CoinSpin => Box::new(Coin { x, y, t: 0.0, dur: 0.9 }),
+            EffectKind::Fireworks => Box::new(extra::Fireworks::new(rng, x, y)),
+            EffectKind::Rainbow => Box::new(extra::Rainbow::new(x, y)),
+            EffectKind::Zap => Box::new(extra::Zap::new(rng, x, y)),
+            EffectKind::Fireflies => Box::new(extra::Fireflies::new(rng, x, y)),
+            EffectKind::Bubbles => Box::new(extra::Bubbles::new(rng, x, y)),
+            EffectKind::MusicNotes => Box::new(extra::MusicNotes::new(rng, x, y)),
+            EffectKind::Leaves => Box::new(extra::Leaves::new(rng, w, h)),
+            EffectKind::Signal => Box::new(extra::Signal::new(x, y)),
         }
     }
 }
